@@ -131,6 +131,32 @@ class ProfileTests(unittest.TestCase):
 
 
 class RemoteTests(unittest.TestCase):
+    def test_codex_sync_restores_only_the_matching_provider_catalog(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'home', return_value=Path(directory)):
+            payload = dict(scope='f' * 32, project=directory, model='gpt-6.2-sol',
+                           base_url='https://example.test/v1/', service_id='gateway-a', key='test-key')
+            root = remote_agent.scope(payload)
+            current = root / 'tools/codex/current.json'
+            current.parent.mkdir(parents=True)
+            current.write_text('{"binary":"managed-codex"}')
+            api_home = root / 'codex-home'
+            catalog = api_home / 'model-catalogs/20bf4eeba2d330aed765ad05e99d78508cc7890494872a1926ae1cdc3a953bde.json'
+            catalog.parent.mkdir(parents=True)
+            catalog.write_text('{"models":[]}')
+            with patch.object(remote_agent, 'prepare_codex_history'), patch.object(remote_agent, 'command'):
+                remote_agent.configure(payload)
+                config = api_home / 'config.toml'
+                self.assertTrue(config.read_text().startswith('model_catalog_json = ' + json.dumps(str(catalog))))
+                remote_agent.configure(dict(payload, service_id='gateway-b'))
+                self.assertNotIn('model_catalog_json', config.read_text())
+                remote_agent.configure(dict(payload, base_url='https://different.test/v1'))
+                self.assertNotIn('model_catalog_json', config.read_text())
+                remote_agent.configure(dict(payload, base_url='https://example.test/v1'))
+                self.assertTrue(config.read_text().startswith('model_catalog_json = ' + json.dumps(str(catalog))))
+                remote_agent.configure(dict(payload, auth_mode='chatgpt'))
+                self.assertNotIn('model_catalog_json', (root / 'codex-chatgpt-home/config.toml').read_text())
+            self.assertEqual(catalog.read_text(), '{"models":[]}')
+
     def test_ide_wrapper_uses_bundled_cli_and_private_auth(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(Path, 'home', return_value=Path(directory)):
             home = Path(directory)

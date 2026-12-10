@@ -753,6 +753,19 @@ def _normalize_codex_history_index(db):
         db.execute("UPDATE backfill_state SET status='pending',last_watermark=NULL,last_success_at=NULL,updated_at=?", (int(time.time()),))
 
 
+def codex_model_catalog(codex_home, p):
+    # Keep the catalog separate from the generated configuration and bind it to
+    # the provider card and endpoint. The official account discovers its own models.
+    service_id = p.get('service_id')
+    base_url = p.get('base_url')
+    if p.get('auth_mode') == 'chatgpt' or not service_id or not base_url:
+        return None
+    provider = json.dumps([service_id, base_url.rstrip('/')], separators=(',', ':'))
+    identity = hashlib.sha256(provider.encode('utf-8')).hexdigest()
+    catalog = codex_home / 'model-catalogs' / (identity + '.json')
+    return catalog if catalog.is_file() else None
+
+
 def configure(p):
     if p.get('reuse') and p.get('auth_mode') != 'chatgpt':
         p = reuse_credentials(p)
@@ -775,6 +788,9 @@ def configure(p):
         config = ('forced_login_method = "chatgpt"\ncli_auth_credentials_store = "file"\nmodel_provider = "edge"\n'
                   '[model_providers.edge]\nname = "OpenAI"\nrequires_openai_auth = true\nsupports_websockets = true\nwire_api = "responses"\n')
     config = 'sqlite_home = ' + json.dumps(str(root / 'codex-history')) + '\n' + config
+    catalog = codex_model_catalog(codex_home, p)
+    if catalog is not None:
+        config = 'model_catalog_json = ' + json.dumps(str(catalog)) + '\n' + config
     current = json.loads((root / 'tools/codex/current.json').read_text())
     # Parse with the installed CLI before committing a profile, without making a model request.
     with tempfile.TemporaryDirectory(prefix='config-check-', dir=str(root)) as directory:
