@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import selectors
 import shutil
 import signal
 import socket
@@ -881,25 +882,8 @@ def import_official_auth(p):
 def official_test(p):
     root = scope(p)
     status = codex_auth_status(p)
-    if not p.get('infer'):
-        proxy = p.get('proxy', '')
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy} if proxy else {}))
-        request = urllib.request.Request('https://chatgpt.com/codex', headers={'User-Agent': 'Mozilla/5.0'})
-        try:
-            with opener.open(request, timeout=30) as response:
-                response.read(1024)
-        except urllib.error.HTTPError as exc:
-            body = exc.read(16384).decode('utf-8', errors='replace')
-            message = ('官方返回地区限制，请检查所选网络线路' if 'unsupported_country_region_territory' in body
-                       else '官方网页返回 HTTP %d；可能被网关或防护拦截，不能据此判断账号无效' % exc.code)
-            return dict(ok=False, authenticated=status['authenticated'], message=message)
-        except (urllib.error.URLError, OSError):
-            return dict(ok=False, authenticated=status['authenticated'], message='板卡到官方网页的网络、TLS 或代理连接失败')
-        return dict(ok=status['authenticated'], authenticated=status['authenticated'],
-                    message='官方网页可达，CLI 已识别账号凭据；尚未验证推理' if status['authenticated']
-                    else '官方网页可达，但此工作环境尚未登录；请编辑官方卡片导入或登录')
-    if not status['authenticated']:
-        return dict(ok=False, message='尚未登录官方账号，请先编辑官方卡片导入或登录')
+    if not p.get('infer') or not status['authenticated']:
+        return status
     env = tool_env(p, root)
     env['CODEX_HOME'] = str(root / 'codex-chatgpt-home')
     for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_ACCESS_TOKEN'):
@@ -923,7 +907,7 @@ def official_test(p):
                 message = '当前 Codex 不支持验证参数，请在 AI 工具升级 Codex'
             else:
                 message = '官方推理未完成，请检查网络、账号权限或服务状态；未将凭据及原始 CLI 输出写入日志'
-            return dict(ok=False, message=message)
+            return dict(status, ok=False, message=message)
     reply = False
     complete = False
     failed = False
@@ -940,24 +924,139 @@ def official_test(p):
         complete = complete or event.get('type') == 'turn.completed'
         failed = failed or event.get('type') in ('turn.failed', 'error')
     ok = reply and complete and not failed
-    return dict(ok=ok, message='官方账号最小推理成功；尚未验证工具调用' if ok else 'CLI 未返回完整的模型回答，推理尚未通过')
+    return dict(status, ok=ok, message='官方账号最小推理成功；尚未验证工具调用' if ok else 'CLI 未返回完整的模型回答，推理尚未通过')
 
 
-def codex_auth_status(p):
+def codex_auth_status(p, binary=None):
     root = scope(p)
-    env = tool_env(p, root)
-    current = root / 'tools/codex/current.json'
-    if not current.exists() or not (root / 'codex-chatgpt-home/auth.json').exists():
-        return dict(authenticated=False)
-    env.update(CODEX_HOME=str(root / 'codex-chatgpt-home'))
-    for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_ACCESS_TOKEN'):
-        env.pop(name, None)
+    home = root / 'codex-chatgpt-home'
+    messages = {
+        'verified': '官方账号已通过在线认证检查',
+        'missing': '此工作环境尚未登录，请在设置 → 认证中登录 ChatGPT',
+        'expired': '官方登录已失效，请在设置 → 认证中重新登录 ChatGPT',
+        'unverified': '暂时无法验证官方登录，请检查 Codex 网络线路或 CLI 后重试',
+        'region': '官方返回地区限制，请检查 Codex 所用的网络线路',
+    }
+
+    def result(state):
+        verified = state == 'verified'
+        return dict(ok=verified, authenticated=verified, auth_state=state, message=messages[state])
+
+    credential = home / 'auth.json'
     try:
-        binary = json.loads(current.read_text())['binary']
-        status = command([binary, 'login', 'status'], env=env, timeout=25)
-    except RuntimeError:
-        return dict(authenticated=False)
-    return dict(authenticated=('chatgpt' in status.lower()))
+        with credential.open() as stream:
+            saved = os.fstat(stream.fileno())
+            auth = parse_official_auth(stream.read(256 * 1024 + 1))
+    except FileNotFoundError:
+        return result('missing')
+    except ValueError:
+        return result('expired')
+    except OSError:
+        return result('unverified')
+    if auth is None:
+        return result('missing')
+
+    env = tool_env(p, root)
+    env.update(CODEX_HOME=str(home), RUST_LOG='warn')
+    env.pop('OPENAI_BASE_URL', None)
+    try:
+        if binary is None:
+            binary = json.loads((root / 'tools/codex/current.json').read_text())['binary']
+        state = probe_codex_account(binary, env)
+        if state == 'expired':
+            current = credential.stat()
+            if (current.st_ino, current.st_mtime_ns) != (saved.st_ino, saved.st_mtime_ns):
+                # Another Codex process can refresh or replace credentials during the check.
+                return result('unverified')
+        return result(state)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return result('unverified')
+
+
+def probe_codex_account(binary, env):
+    # Let Codex manage OAuth token rotation. The rate-limit read verifies the
+    # account without sending a prompt. Keep diagnostic storage out of history.
+    with tempfile.TemporaryDirectory(prefix='edge-codex-auth-') as directory, tempfile.TemporaryFile() as stderr:
+        args = [str(binary), '-c', 'cli_auth_credentials_store="file"', '-c', 'model_provider="openai"',
+                '-c', 'sqlite_home=' + json.dumps(directory), 'app-server']
+        with subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=stderr, start_new_session=True) as process, selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            deadline = time.monotonic() + 30
+            pending = b''
+            request_id = 0
+
+            def send(message):
+                process.stdin.write((json.dumps(message) + '\n').encode())
+                process.stdin.flush()
+
+            def request(method, **params):
+                nonlocal pending, request_id
+                request_id += 1
+                send(dict(id=request_id, method=method, params=params))
+                while time.monotonic() < deadline:
+                    line, newline, remainder = pending.partition(b'\n')
+                    if newline:
+                        pending = remainder
+                        reply = json.loads(line)
+                        if reply.get('id') == request_id:
+                            return reply
+                    elif selector.select(max(0, deadline - time.monotonic())):
+                        chunk = os.read(process.stdout.fileno(), 65536)
+                        if not chunk:
+                            break
+                        pending += chunk
+                    else:
+                        break
+                raise RuntimeError('Codex account check did not complete')
+
+            def diagnostic(reply):
+                end = os.fstat(stderr.fileno()).st_size
+                start = max(0, end - 65536)
+                log = os.pread(stderr.fileno(), end - start, start).decode(errors='replace')
+                return (json.dumps(reply.get('error', {})) + log).lower()
+
+            try:
+                if 'result' not in request('initialize', clientInfo=dict(name='edge_switch', version='2.0')):
+                    return 'unverified'
+                send(dict(method='initialized'))
+                return verify_codex_account(request, diagnostic)
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def verify_codex_account(request, diagnostic):
+    def failed_state(reply):
+        detail = diagnostic(reply)
+        if 'unsupported_country_region_territory' in detail:
+            return 'region'
+        if re.search(r'refresh_token_(?:revoked|reused|expired|invalidated)|invalid_grant|'
+                     r'refresh token (?:was revoked|has been revoked|was already used|has expired)', detail):
+            return 'expired'
+        return 'unverified'
+
+    def unauthorized(reply):
+        return '401 unauthorized' in json.dumps(reply.get('error', {})).lower()
+
+    limits = request('account/rateLimits/read')
+    if isinstance(limits.get('result', {}).get('rateLimits'), dict):
+        return 'verified'
+    state = failed_state(limits)
+    if state != 'unverified' or not unauthorized(limits):
+        return state
+    # Some Codex versions only refresh on demand after an HTTP 401.
+    refreshed = request('account/read', refreshToken=True)
+    account = refreshed.get('result', {}).get('account') or {}
+    if account.get('type') != 'chatgpt':
+        return failed_state(refreshed)
+    limits = request('account/rateLimits/read')
+    if isinstance(limits.get('result', {}).get('rateLimits'), dict):
+        return 'verified'
+    state = failed_state(limits)
+    return 'expired' if state == 'unverified' and unauthorized(limits) else state
 
 
 def vscode_server(p):
@@ -1160,9 +1259,7 @@ def configure_ide(p):
     (root / 'run-ide-codex').chmod(0o700)
     env = tool_env(p, root)
     if p.get('auth_mode') == 'chatgpt':
-        authenticated = codex_auth_status(p)['authenticated']
-        return dict(cli=str(root / 'run-ide-codex'), auth='ChatGPT',
-                    message='已确认官方 ChatGPT 登录' if authenticated else '已配置官方登录入口，尚未授权；请点击“登录 ChatGPT”完成设备授权')
+        return dict(codex_auth_status(p, binary), cli=str(root / 'run-ide-codex'), auth='ChatGPT')
     try:
         status = command([str(root / 'run-ide-codex'), 'login', 'status'], env=env, timeout=25)
     except RuntimeError:

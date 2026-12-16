@@ -67,7 +67,7 @@ class OfficialCardTests(unittest.TestCase):
         task, done = self.pending.pop()
         with patch.object(Board, 'call', return_value=dict(authenticated=True)) as call, patch('workbench.api_ui.messagebox.showinfo'):
             done(task())
-        call.assert_called_once_with('codex_auth_status')
+        call.assert_called_once_with('codex_auth_status', proxy='')
         self.assertEqual(app.current.codex_auth, 'api')
 
 if __name__ == '__main__':

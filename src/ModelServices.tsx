@@ -6,7 +6,15 @@ import { ordered, moveItem } from "./listOrder";
 import { defaultProtocol } from "./providerConfig";
 import officialIcon from "../image/providers/openai-official.svg";
 import addIcon from "../image/加.png";
-import { Official, Profile, Service, Snapshot, ToolId } from "./types";
+import {
+  Official,
+  officialAccountLabel,
+  officialAccountReady,
+  Profile,
+  Service,
+  Snapshot,
+  ToolId,
+} from "./types";
 import {
   detectProvider,
   protocolNames,
@@ -53,10 +61,8 @@ export function ModelServices({
     tool === "codex"
       ? current.codex_auth === "chatgpt"
       : tool !== "harness" && (!activeId || activeId === "official");
-  const officialReady = !!(
-    data.official[current.id]?.has_credentials ||
-    data.official[current.id]?.remote_authenticated
-  );
+  const account = data.official[current.id];
+  const officialReady = officialAccountReady(account);
   const services = (data.services[current.id] || []).filter(
     (s) => s.scope === "universal" || (s.tool || "codex") === tool,
   );
@@ -184,12 +190,7 @@ export function ModelServices({
                   </span>
                   <small>
                     {data.official[current.id]?.name || t("官方 ChatGPT 账号")}{" "}
-                    ·{" "}
-                    {data.official[current.id]?.has_credentials
-                      ? t("已保存导入凭据")
-                      : data.official[current.id]?.remote_authenticated
-                        ? t("已确认板卡账号登录")
-                        : t("请先在设置中认证")}
+                    · {t(officialAccountLabel(account))}
                   </small>
                   {data.official[current.id]?.note && (
                     <small>{data.official[current.id]?.note}</small>
@@ -209,7 +210,7 @@ export function ModelServices({
                       <ActionIcon name="activate" />
                     )}
                   </button>
-                  {!officialReady && (
+                  {!account?.remote_authenticated && (
                     <button
                       className="authenticate-link"
                       title={t("前往设置认证")}

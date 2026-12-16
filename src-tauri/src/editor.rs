@@ -557,6 +557,7 @@ pub async fn open(
         install.args(["--install-extension", "ms-vscode-remote.remote-ssh"]);
         transport::output(install, 180).await?;
     }
+    let mut auth_notice = None;
     if p.codex_auth == "chatgpt"
         || info["codex_configured"] == true
         || !tasks::api(core, p).await?["key"]
@@ -578,6 +579,11 @@ pub async fn open(
             return Err("远程扩展尚未验证就绪，未同步凭据".into());
         }
         let ide = tasks::configure(core, p, scope, true).await?;
+        if p.codex_auth == "chatgpt" && ide["authenticated"] != true {
+            let message = ide["message"].as_str().unwrap_or("暂时无法验证官方登录");
+            tasks::progress(app, id, message);
+            auth_notice = Some(message.to_string());
+        }
         settings["chatgpt.cliExecutable"] = ide["cli"].clone();
         settings["chatgpt.openOnStartup"] = json!(true);
         settings["chatgpt.localeOverride"] = json!("zh-CN");
@@ -593,7 +599,11 @@ pub async fn open(
         &p.project,
     ]);
     transport::output(launch, 30).await?;
-    Ok(json!({"message":"已发送 VS Code 打开请求，实际连接请查看编辑器或连接诊断"}))
+    let message = match auth_notice {
+        Some(notice) => format!("已发送 VS Code 打开请求。{notice}"),
+        None => "已发送 VS Code 打开请求，实际连接请查看编辑器或连接诊断".into(),
+    };
+    Ok(json!({"message":message}))
 }
 fn ssh_executable() -> String {
     for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {

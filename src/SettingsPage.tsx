@@ -6,6 +6,8 @@ import {
   defaultPreferences,
   isRunning,
   Official,
+  officialAccountLabel,
+  officialAccountReady,
   Preferences,
   Profile,
   Snapshot,
@@ -74,7 +76,7 @@ export function SettingsPage({
     };
   }, []);
   const account = data.official[current.id];
-  const ready = !!(account?.has_credentials || account?.remote_authenticated);
+  const ready = officialAccountReady(account);
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<{
     available: boolean;
@@ -326,12 +328,10 @@ export function SettingsPage({
                     {current.name}
                   </p>
                 </div>
-                <span className={`auth-state ${ready ? "ready" : ""}`}>
-                  {account?.remote_authenticated
-                    ? t("已确认登录")
-                    : account?.has_credentials
-                      ? t("已导入凭据")
-                      : t("尚未认证")}
+                <span
+                  className={`auth-state ${account?.remote_authenticated ? "ready" : ""}`}
+                >
+                  {t(officialAccountLabel(account))}
                 </span>
               </article>
               <div className="buttons">

@@ -513,7 +513,16 @@ async fn save_official(
             s.data["official"][&profile_id]["icon"] = json!(icon);
         }
         if let Some(credentials) = credentials {
-            s.data["official"][&profile_id]["credentials"] = json!(credentials);
+            let entry = s.data["official"][&profile_id].as_object_mut().unwrap();
+            entry.insert("credentials".into(), json!(credentials));
+            for name in [
+                "auth_state",
+                "remote_authenticated",
+                "verified_target",
+                "verified_at",
+            ] {
+                entry.remove(name);
+            }
         }
         s.save()?;
         *live = s;

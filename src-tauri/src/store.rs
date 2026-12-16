@@ -328,11 +328,11 @@ impl Store {
             if let Some(obj) = entry.as_object_mut() {
                 let saved = obj.remove("credentials").is_some();
                 obj.insert("has_credentials".into(), json!(saved));
-                let authenticated = self.profile(id).is_ok_and(|p| {
-                    self.data["official"][id]["remote_authenticated"] == true
-                        && self.data["official"][id]["verified_target"] == Self::auth_target(&p)
-                });
-                obj.insert("remote_authenticated".into(), json!(authenticated));
+                let state = self
+                    .profile(id)
+                    .map_or("missing", |p| self.official_auth_state(&p));
+                obj.insert("auth_state".into(), json!(state));
+                obj.insert("remote_authenticated".into(), json!(state == "verified"));
                 obj.remove("verified_target");
             }
         }
@@ -346,11 +346,27 @@ impl Store {
     pub fn auth_target(p: &Profile) -> Value {
         json!([p.host, p.port, p.user, p.identity])
     }
-    pub fn official_ready(&self, p: &Profile) -> bool {
+    fn official_auth_state(&self, p: &Profile) -> &str {
         let entry = &self.data["official"][&p.id];
-        entry["credentials"].as_str().is_some_and(|s| !s.is_empty())
-            || (entry["remote_authenticated"] == true
-                && entry["verified_target"] == Self::auth_target(p))
+        if entry["verified_target"] != Self::auth_target(p) {
+            return "missing";
+        }
+        // Older builds used local credential presence as proof of login.
+        entry["auth_state"].as_str().unwrap_or_else(|| {
+            if entry["remote_authenticated"] == true {
+                "unverified"
+            } else {
+                "missing"
+            }
+        })
+    }
+    pub fn official_ready(&self, p: &Profile) -> bool {
+        let state = self.official_auth_state(p);
+        matches!(state, "verified" | "unverified" | "region")
+            || (state != "expired"
+                && self.data["official"][&p.id]["credentials"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()))
     }
     pub fn key(&self, p: &Profile) -> Result<String, String> {
         let id = if p.active_api.is_empty() {

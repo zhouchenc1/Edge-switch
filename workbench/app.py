@@ -545,7 +545,8 @@ class App(EnvironmentManagement, OfficialManagement, ApiManagement, Layout):
     def login_chatgpt(self, on_success=None):
         board = self.board()
         def task():
-            board.call('configure', auth_mode='chatgpt', project=board.profile.project, proxy=self.proxy_url(board))
+            proxy = self.proxy_url(board)
+            board.call('configure', auth_mode='chatgpt', project=board.profile.project, proxy=proxy)
             process = board.console('python3 ~/.local/share/edge-ssh-ai/' + board.scope + '/run-codex.py login --device-auth')
             try:
                 status = process.wait(timeout=600)
@@ -554,8 +555,9 @@ class App(EnvironmentManagement, OfficialManagement, ApiManagement, Layout):
                 raise RuntimeError('ChatGPT 授权超时，请重新点击登录') from None
             if status:
                 raise RuntimeError('ChatGPT 授权未完成；请检查终端提示、账号权限及 Codex 网络线路。可在官方账号安全设置中启用设备码登录后重试。')
-            if not board.call('codex_auth_status')['authenticated']:
-                raise RuntimeError('尚未确认 ChatGPT 登录，请重新授权')
+            result = board.call('codex_auth_status', proxy=proxy)
+            if not result['authenticated']:
+                raise RuntimeError(result['message'])
             return '已确认 ChatGPT 登录；可以打开 Codex 终端或 VS Code。'
         self.log('请在弹出的终端查看官方授权网址与设备码，在电脑浏览器完成授权；请勿向他人发送设备码。')
         self.run('等待 ChatGPT 授权（请查看终端）', task, on_success)

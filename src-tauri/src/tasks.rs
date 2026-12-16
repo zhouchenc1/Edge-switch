@@ -329,14 +329,19 @@ pub async fn configure(core: &Core, p: &Profile, scope: &str, ide: bool) -> Resu
     if ide {
         v["private_server"] = json!(true);
     }
-    core.call(
-        p,
-        scope,
-        if ide { "configure_ide" } else { "configure" },
-        v,
-        100,
-    )
-    .await
+    let result = core
+        .call(
+            p,
+            scope,
+            if ide { "configure_ide" } else { "configure" },
+            v,
+            100,
+        )
+        .await?;
+    if ide && p.codex_auth == "chatgpt" {
+        remember_auth(core, p, &result, false)?;
+    }
+    Ok(result)
 }
 async fn import_auth(core: &Core, p: &Profile, scope: &str) -> Result<(), String> {
     let auth = {
@@ -361,7 +366,7 @@ async fn import_auth(core: &Core, p: &Profile, scope: &str) -> Result<(), String
 fn remember_auth(
     core: &Core,
     p: &Profile,
-    authenticated: bool,
+    status: &Value,
     fresh_login: bool,
 ) -> Result<(), String> {
     let mut live = core.store.lock().unwrap();
@@ -370,7 +375,9 @@ fn remember_auth(
         next.data["official"][&p.id] = json!({"name":"OpenAI Official"});
     }
     let entry = &mut next.data["official"][&p.id];
-    entry["remote_authenticated"] = json!(authenticated);
+    let state = status["auth_state"].as_str().unwrap_or("unverified");
+    entry["auth_state"] = json!(state);
+    entry["remote_authenticated"] = json!(state == "verified");
     entry["verified_target"] = store::Store::auth_target(p);
     entry["verified_at"] = json!(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -382,6 +389,16 @@ fn remember_auth(
     next.save()?;
     *live = next;
     Ok(())
+}
+
+async fn check_official(
+    core: &Core,
+    p: &Profile,
+    scope: &str,
+    proxy: &str,
+) -> Result<Value, String> {
+    core.call(p, scope, "codex_auth_status", json!({"proxy":proxy}), 60)
+        .await
 }
 async fn execute(
     core: Arc<Core>,
@@ -459,20 +476,14 @@ async fn execute(
                     100,
                 )
                 .await?;
-            if let Some(authenticated) = result["authenticated"].as_bool() {
-                remember_auth(&core, p, authenticated, false)?;
-            }
+            remember_auth(&core, p, &result, false)?;
             Ok(result)
         }
         "auth_status" => {
-            let result = core
-                .call(p, scope, "codex_auth_status", json!({}), 60)
-                .await?;
-            let authenticated = result["authenticated"] == true;
-            remember_auth(&core, p, authenticated, false)?;
-            Ok(
-                json!({"authenticated":authenticated,"message":if authenticated {"已确认官方账号登录，可在模型服务中启用"}else{"尚未登录，请完成账号授权"}}),
-            )
+            let proxy = core.route(p, "codex").await?;
+            let result = check_official(&core, p, scope, &proxy).await?;
+            remember_auth(&core, p, &result, false)?;
+            Ok(result)
         }
         "setup_ssh" => setup_ssh(&core, app, id, p, scope).await,
         "tool_login" => {
@@ -513,15 +524,18 @@ async fn execute(
             Ok(json!({"message":"已打开板卡工具终端"}))
         }
         "codex" | "login" => {
-            if action == "login" {
+            let login_proxy = if action == "login" {
                 let mut login_profile = p.clone();
                 login_profile.codex_auth = "chatgpt".into();
-                let payload = json!({"auth_mode":"chatgpt","project":p.project,"proxy":core.route(p,"codex").await?});
+                let proxy = core.route(p, "codex").await?;
+                let payload = json!({"auth_mode":"chatgpt","project":p.project,"proxy":proxy});
                 core.call(&login_profile, scope, "configure", payload, 100)
                     .await?;
+                Some(proxy)
             } else {
                 configure(&core, p, scope, false).await?;
-            }
+                None
+            };
             let command = format!(
                 "python3 ~/.local/share/edge-ssh-ai/{scope}/run-codex.py{}",
                 if action == "login" {
@@ -532,17 +546,12 @@ async fn execute(
             );
             progress(app, id, "请查看弹出的终端窗口");
             console(p, Some(command), action == "login").await?;
-            if action == "login" {
-                let authenticated = core
-                    .call(p, scope, "codex_auth_status", json!({}), 60)
-                    .await?["authenticated"]
-                    == true;
-                remember_auth(&core, p, authenticated, authenticated)?;
-                if !authenticated {
-                    return Err("尚未确认官方登录，请检查终端授权结果".into());
-                }
+            if let Some(proxy) = login_proxy {
+                let result = check_official(&core, p, scope, &proxy).await;
+                remember_auth(&core, p, result.as_ref().unwrap_or(&Value::Null), true)?;
+                return result;
             }
-            Ok(json!({"message":if action=="login"{"已确认官方账号登录"}else{"已打开 Codex 终端"}}))
+            Ok(json!({"message":"已打开 Codex 终端"}))
         }
         "proxy_start" => {
             let mut p = p.clone();
@@ -762,12 +771,26 @@ mod tests {
     fn remote_auth_is_bound_to_target_and_does_not_switch_api() {
         let core = crate::tests::core();
         let profile = {
-            let s = core.store.lock().unwrap();
-            s.profile(s.data["selected_profile"].as_str().unwrap())
-                .unwrap()
+            let mut s = core.store.lock().unwrap();
+            let profile = s
+                .profile(s.data["selected_profile"].as_str().unwrap())
+                .unwrap();
+            assert!(!s.official_ready(&profile));
+            s.data["official"][&profile.id] = json!({
+                "remote_authenticated": true, "verified_target": store::Store::auth_target(&profile)
+            });
+            assert_eq!(
+                s.snapshot()["official"][&profile.id]["auth_state"],
+                "unverified"
+            );
+            assert_eq!(
+                s.snapshot()["official"][&profile.id]["remote_authenticated"],
+                false
+            );
+            assert!(s.official_ready(&profile));
+            profile
         };
-        assert!(!core.store.lock().unwrap().official_ready(&profile));
-        remember_auth(&core, &profile, true, true).unwrap();
+        remember_auth(&core, &profile, &json!({"auth_state":"verified"}), true).unwrap();
         let s = core.store.lock().unwrap();
         assert!(s.official_ready(&profile));
         assert_eq!(s.profile(&profile.id).unwrap().codex_auth, "api");
@@ -781,7 +804,7 @@ mod tests {
         let dir = s.directory.clone();
         drop(s);
         assert!(store::Store::load(dir).unwrap().official_ready(&profile));
-        remember_auth(&core, &profile, false, false).unwrap();
+        remember_auth(&core, &profile, &json!({"auth_state":"expired"}), false).unwrap();
         assert!(!core.store.lock().unwrap().official_ready(&profile));
     }
     #[test]

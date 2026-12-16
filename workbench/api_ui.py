@@ -138,22 +138,21 @@ class ApiManagement:
             return self.login_chatgpt(on_success=commit)
         def task():
             self.prepare_official(board)
-            return board.call('codex_auth_status')
+            return board.call('codex_auth_status', proxy=self.proxy_url(board))
         def done(result):
             if result.get('authenticated'):
                 commit()
             else:
-                self.open_official_editor()
-                self.status.set('尚未登录 · 请在官方服务编辑窗口导入 auth.json 或点击账号登录')
+                if result.get('auth_state', 'missing') in ('missing', 'expired'):
+                    self.open_official_editor()
+                self.status.set(result.get('message', '请在官方服务编辑窗口导入 auth.json 或点击账号登录'))
         self.run('启用 OpenAI Official', task, done)
 
     def check_official(self):
         board = self.board()
         def done(result):
-            messagebox.showinfo('OpenAI Official',
-                '官方 ChatGPT 账号已登录。额度与推理可用性请在 Codex 中查看；本次未发送推理请求。'
-                if result.get('authenticated') else '尚未登录官方 ChatGPT 账号。请点击官方卡片的“启用”或“登录”。')
-        self.run('检查官方账号状态', lambda: board.call('codex_auth_status'), done)
+            messagebox.showinfo('OpenAI Official', result.get('message', '暂时无法验证官方登录'))
+        self.run('检查官方账号状态', lambda: board.call('codex_auth_status', proxy=self.proxy_url(board)), done)
 
     def service_board(self, entry):
         p = self.snapshot()

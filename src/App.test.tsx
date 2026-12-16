@@ -367,6 +367,7 @@ describe("桌面工作流", () => {
     await models();
     data.official[data.selected_profile] = {
       name: "官方账号",
+      auth_state: "verified",
       remote_authenticated: true,
     };
     await refreshSnapshot();
@@ -382,6 +383,21 @@ describe("桌面工作流", () => {
         tool: "codex",
       }),
     );
+  });
+  it("已失效的导入凭据显示重新授权入口", async () => {
+    data.official[data.selected_profile] = {
+      name: "官方账号",
+      auth_state: "expired",
+      has_credentials: true,
+      remote_authenticated: false,
+    };
+    await models();
+    expect(screen.getByText(/登录已失效，请重新授权/)).toBeTruthy();
+    const enable = screen.getByRole("button", { name: "启用官方账号" });
+    expect((enable as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "前往设置认证" }));
+    expect(screen.getByText("登录已失效，请重新授权")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "登录 ChatGPT" })).toBeTruthy();
   });
   it("设置持久化主题、首页工具与唱片动画偏好", async () => {
     data.preferences = structuredClone(defaultPreferences);

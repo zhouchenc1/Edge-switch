@@ -36,6 +36,7 @@ export type Service = {
   protocol: string;
 };
 export type Official = {
+  auth_state?: "verified" | "missing" | "expired" | "unverified" | "region";
   remote_authenticated?: boolean;
   verified_at?: number;
   icon?: string;
@@ -43,6 +44,26 @@ export type Official = {
   note?: string;
   has_credentials?: boolean;
 };
+export function officialAccountReady(account?: Official) {
+  const state = account?.auth_state;
+  return (
+    state !== "expired" &&
+    !!(
+      state === "unverified" ||
+      state === "region" ||
+      account?.has_credentials ||
+      account?.remote_authenticated
+    )
+  );
+}
+export function officialAccountLabel(account?: Official) {
+  if (account?.auth_state === "expired") return "登录已失效，请重新授权";
+  if (account?.auth_state === "region") return "官方认证受地区限制";
+  if (account?.auth_state === "unverified") return "官方登录待验证";
+  if (account?.remote_authenticated) return "上次在线验证通过";
+  if (account?.has_credentials) return "已保存导入凭据";
+  return "尚未认证";
+}
 export type Task = {
   id: string;
   profile_id: string;

@@ -1,15 +1,13 @@
 ﻿"""OAuth imports, refresh preservation, explicit inference, and credential redaction."""
 import json
-import io
-import urllib.error
 from pathlib import Path
 import tempfile
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from workbench.app import App
 from workbench.core import Store, Board
-from workbench.remote_agent import parse_official_auth, import_official_auth, official_test
+from workbench.remote_agent import codex_auth_status, parse_official_auth, import_official_auth, official_test, verify_codex_account
 
 AUTH = dict(auth_mode='chatgpt', OPENAI_API_KEY=None, tokens=dict(access_token='private-access', refresh_token='private-refresh', id_token='private-id', account_id='account'))
 
@@ -34,16 +32,49 @@ class OfficialImportTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text())['tokens']['access_token'], 'rotated-access')
             import_official_auth(dict(auth_json=json.dumps(dict(AUTH, tokens=dict(AUTH['tokens'], access_token='new-account-access')))))
             self.assertEqual(json.loads(path.read_text())['tokens']['access_token'], 'new-account-access')
-    def test_network_region_error_is_distinct_from_credentials(self):
-        error = urllib.error.HTTPError('https://chatgpt.com/codex', 403, 'Forbidden', {},
-                    io.BytesIO(b'{"error":{"code":"unsupported_country_region_territory"}}'))
+    def test_stored_credentials_require_online_verification(self):
+        with tempfile.TemporaryDirectory() as directory, patch('workbench.remote_agent.scope', return_value=Path(directory)):
+            payload = dict(auth_json=json.dumps(AUTH), proxy='http://127.0.0.1:43210')
+            import_official_auth(payload)
+            for state in ('verified', 'expired', 'region', 'unverified'):
+                with self.subTest(state=state), patch('workbench.remote_agent.probe_codex_account', return_value=state) as probe:
+                    result = codex_auth_status(payload, '/extension/codex')
+                    self.assertEqual(result['authenticated'], state == 'verified')
+                    self.assertEqual(result['auth_state'], state)
+                    binary, env = probe.call_args.args
+                    self.assertEqual(binary, '/extension/codex')
+                    self.assertEqual(env['CODEX_HOME'], str(Path(directory) / 'codex-chatgpt-home'))
+                    self.assertEqual(env['HTTPS_PROXY'], payload['proxy'])
+                    self.assertNotIn('private-', str(result))
+
+    def test_online_check_distinguishes_revocation_region_and_network(self):
+        for error, state in (
+            ('refresh token was revoked', 'expired'),
+            ('403 unsupported_country_region_territory', 'region'),
+            ('could not connect to proxy', 'unverified'),
+        ):
+            with self.subTest(state=state):
+                request = Mock(return_value=dict(error=dict(message=error)))
+                self.assertEqual(verify_codex_account(request, lambda reply: reply['error']['message']), state)
+                request.assert_called_once_with('account/rateLimits/read')
+
+    def test_online_check_retries_once_after_successful_refresh(self):
+        unauthorized = dict(error=dict(message='GET failed: 401 Unauthorized'))
+        refreshed = dict(result=dict(account=dict(type='chatgpt')))
+        limits = dict(result=dict(rateLimits=dict(limitId='codex')))
+        request = Mock(side_effect=[unauthorized, refreshed, limits])
+        self.assertEqual(verify_codex_account(request, lambda reply: ''), 'verified')
+        self.assertEqual(request.call_args_list, [call('account/rateLimits/read'),
+                                                call('account/read', refreshToken=True),
+                                                call('account/rateLimits/read')])
+
+    def test_failed_online_check_never_starts_inference(self):
+        status = dict(ok=False, authenticated=False, auth_state='region', message='官方返回地区限制')
         with patch('workbench.remote_agent.scope', return_value=Path('.')), \
-             patch('workbench.remote_agent.codex_auth_status', return_value=dict(authenticated=True)), \
-             patch('workbench.remote_agent.urllib.request.OpenerDirector.open', side_effect=error):
-            result = official_test(dict(infer=False))
-        self.assertFalse(result['ok'])
-        self.assertTrue(result['authenticated'])
-        self.assertIn('地区限制', result['message'])
+             patch('workbench.remote_agent.codex_auth_status', return_value=status), \
+             patch('workbench.remote_agent.command') as command:
+            self.assertEqual(official_test(dict(infer=True)), status)
+            command.assert_not_called()
 
     def test_inference_only_accepts_complete_reply_and_hides_raw_errors(self):
         with tempfile.TemporaryDirectory() as directory:
