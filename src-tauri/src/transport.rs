@@ -245,6 +245,8 @@ mod protocol_tests {
             .await
             .unwrap();
         assert_eq!(success["authenticated"], false);
+        assert_eq!(success["auth_state"], "missing");
+        assert!(success["message"].as_str().unwrap().contains("尚未登录"));
         assert!(rpc.child_alive());
         rpc.child.kill().await.unwrap();
     }

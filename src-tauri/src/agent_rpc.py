@@ -25,5 +25,6 @@ def serve(namespace):
         except Exception as exc:
             response = {'id': request.get('id') if isinstance(request, dict) else None,
                         'error': str(exc)}
-        transport_out.write(json.dumps(response, ensure_ascii=False) + '\n')
+        # Keep the wire independent of the remote shell or test runner's code page.
+        transport_out.write(json.dumps(response) + '\n')
         transport_out.flush()
