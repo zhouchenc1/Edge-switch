@@ -71,6 +71,9 @@ const actionIcons: Record<string, string> = {
   sync_api: activateIcon,
   versions: toolsIcon,
   install_runtime: toolsIcon,
+  install_public_runtime: toolsIcon,
+  install_public_codex: toolsIcon,
+  use_public_codex: toolsIcon,
   reuse_tools: toolsIcon,
   vscode_diagnostics: verifyIcon,
 };
@@ -736,14 +739,18 @@ export function App() {
                 <h2>{t("工具部署")}</h2>
                 <p>
                   {t(
-                    "安装到当前环境专属目录，不替换系统 Node.js。先查询版本，再选择安装。",
+                    "板卡有公共 Codex 时，未指定独立版本的工作环境会自动使用公共程序。各工作环境分别保存登录和会话。",
                   )}
                 </p>
+                <BoardCodexStatus data={data} profileId={editing.id} />
                 <div className="buttons">
                   {editorButton("检查设备", "diagnose")}
                   {editorButton("查询可用版本", "versions")}
                   {editorButton("安装独立 Node.js", "install_runtime")}
                   {editorButton("复用已有工具", "reuse_tools")}
+                  {editorButton("使用板卡公共 Codex", "use_public_codex")}
+                  {editing.user === "root" &&
+                    editorButton("准备公共 Node.js", "install_public_runtime")}
                 </div>
                 <ToolInstaller
                   data={data}
@@ -751,6 +758,14 @@ export function App() {
                   disabled={editingBusy}
                   install={(tool, version) =>
                     void configureEnvironment("install_tool", { tool, version })
+                  }
+                  installPublic={
+                    editing.user === "root"
+                      ? (version) =>
+                          void configureEnvironment("install_public_codex", {
+                            version,
+                          })
+                      : undefined
                   }
                 />
               </div>
@@ -1142,16 +1157,61 @@ export function App() {
     </div>
   );
 }
+function BoardCodexStatus({
+  data,
+  profileId,
+}: {
+  data: Snapshot;
+  profileId: string;
+}) {
+  const result = data.tasks
+    .filter(
+      (task) =>
+        task.profile_id === profileId &&
+        task.label === "检查设备" &&
+        task.state === "已完成",
+    )
+    .at(-1)?.result as
+    | {
+        user?: string;
+        arch?: string;
+        public_codex?: { version: string } | null;
+        tool_inventory?: {
+          tools?: { codex?: { source: string; version: string } | null };
+        };
+      }
+    | undefined;
+  if (!result) return null;
+  const codex = result.tool_inventory?.tools?.codex;
+  return (
+    <p>
+      {[
+        result.user,
+        result.arch,
+        codex
+          ? `${t(codex.source === "device_shared" ? "当前使用公共 Codex" : "当前使用独立 Codex")} ${codex.version}`
+          : t("当前环境未发现 Codex"),
+        result.public_codex && codex?.source !== "device_shared"
+          ? `${t("板卡公共版本")} ${result.public_codex.version}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    </p>
+  );
+}
 function ToolInstaller({
   data,
   profileId,
   disabled,
   install,
+  installPublic,
 }: {
   data: Snapshot;
   profileId: string;
   disabled: boolean;
   install: (tool: string, version: string) => void;
+  installPublic?: (version: string) => void;
 }) {
   const [selected, setSelected] = useState<Record<string, string>>({});
   const task = data.tasks
@@ -1198,6 +1258,16 @@ function ToolInstaller({
           </button>
         </label>
       ))}
+      {installPublic && (
+        <div className="buttons">
+          <button
+            disabled={disabled || !selected[`${profileId}:codex`]}
+            onClick={() => installPublic(selected[`${profileId}:codex`])}
+          >
+            {t("安装或升级公共 Codex")}
+          </button>
+        </div>
+      )}
     </div>
   );
 }

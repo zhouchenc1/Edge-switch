@@ -46,7 +46,8 @@ class AuthTests(unittest.TestCase):
                 captured.update(env)
             with patch.dict(os.environ, dict(OPENAI_API_KEY='inherited', OPENAI_BASE_URL='https://example.com', CODEX_ACCESS_TOKEN='inherited')):
                 with patch('os.execve', side_effect=execve):
-                    exec(compile(remote_agent.IDE_LAUNCHER, 'launcher', 'exec'), {'__file__': str(root / 'run-ide-codex')})
+                    launcher = remote_agent.with_codex_resolver(remote_agent.IDE_LAUNCHER)
+                    exec(compile(launcher, 'launcher', 'exec'), {'__file__': str(root / 'run-ide-codex')})
             self.assertNotIn('OPENAI_API_KEY', captured)
             self.assertNotIn('OPENAI_BASE_URL', captured)
             self.assertNotIn('CODEX_ACCESS_TOKEN', captured)

@@ -1,6 +1,6 @@
 """Uploaded over SSH stdin; Python 3.8+, no third-party dependencies."""
 import hashlib
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -11,6 +11,7 @@ import shutil
 import signal
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -31,6 +32,70 @@ TOOL_PACKAGES = {
     'gemini': ('@google/gemini-cli', 'gemini'),
     'opencode': ('opencode-ai', 'opencode'),
 }
+
+PUBLIC_PROGRAMS = Path('/opt/edge-switch')
+
+# The standalone remote launcher uses the same resolver as the agent so a newly
+# opened CLI follows the public version without rewriting workspace settings.
+CODEX_PROGRAM_RESOLVER = """
+def trusted_program_path(root, path):
+    try:
+        path = Path(path)
+        if not path.is_absolute() or root.resolve() != root:
+            return False
+        requested = path.relative_to(root)
+        if '..' in requested.parts:
+            return False
+        resolved = path.resolve(strict=True).relative_to(root)
+        paths = [root]
+        for parts in (requested.parts, resolved.parts):
+            paths.extend(root.joinpath(*parts[:index]) for index in range(1, len(parts) + 1))
+        return all(info.st_uid == 0 and (stat.S_ISLNK(info.st_mode) or not info.st_mode & 0o022)
+                   for info in (item.lstat() for item in paths))
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return False
+
+
+def public_codex_program(root):
+    marker = root / 'tools/codex/current.json'
+    try:
+        if not trusted_program_path(root, marker):
+            return None
+        value = json.loads(marker.read_text(encoding='utf-8'))
+        binary = Path(value['binary'])
+        runtime = Path(value['runtime'])
+        node = runtime / 'bin/node'
+        if (trusted_program_path(root, binary) and binary.is_file() and os.access(binary, os.X_OK)
+                and trusted_program_path(root, node) and node.is_file() and os.access(node, os.X_OK)):
+            return dict(binary=str(binary), runtime=str(runtime), version=str(value.get('version', '?')),
+                        source='device_shared')
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
+
+
+def codex_program(workspace, public_root):
+    marker = workspace / 'tools/codex/current.json'
+    try:
+        private = json.loads(marker.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        private = None
+    if private and private.get('prefer_private') and os.access(private['binary'], os.X_OK):
+        return private
+    public = public_codex_program(public_root)
+    if public:
+        return public
+    if private is None:
+        raise FileNotFoundError('未找到工作环境 Codex，请安装或接入已有工具')
+    return private
+
+
+def prepend_codex_runtime(env, program):
+    if program.get('runtime'):
+        env['PATH'] = str(Path(program['runtime']) / 'bin') + os.pathsep + env.get('PATH', '')
+    return env
+"""
+exec(CODEX_PROGRAM_RESOLVER)
 
 
 def clean_env(proxy=''):
@@ -86,17 +151,24 @@ def discover_tools(root):
     if not (runtime / 'bin/node').is_file():
         runtime = next((x for x in sorted(shared.glob('*/runtime'))
                         if (x / 'bin/node').is_file()), None)
+    public_codex = public_codex_program(PUBLIC_PROGRAMS)
+    if not runtime:
+        shared_runtime = public_codex['runtime'] if public_codex else public_node_runtime()
+        if shared_runtime:
+            runtime = Path(shared_runtime)
     tools = {}
     for tool, (_, executable) in TOOL_PACKAGES.items():
         candidates = [root / 'tools' / tool / 'current.json']
         candidates += sorted(shared.glob('*/tools/' + tool + '/current.json'))
-        found = None
+        found = public_codex if tool == 'codex' else None
         for path in dict.fromkeys(candidates):
             try:
                 value = json.loads(path.read_text())
                 binary = Path(value['binary'])
                 if not binary.is_absolute() or not binary.is_file() or not os.access(str(binary), os.X_OK):
                     continue
+                if found and (path != candidates[0] or not value.get('prefer_private')):
+                    break
                 found = dict(binary=str(binary), version=str(value.get('version', '?')),
                              source='current' if path == candidates[0] else 'other_environment')
                 break
@@ -115,9 +187,17 @@ def reuse_tools(p):
     root = scope(p)
     inventory = discover_tools(root)
     required = p.get('tools', ['codex', 'harness'])
+    if p.get('public_codex'):
+        if required != ['codex']:
+            raise ValueError('请选择公共 Codex')
+        public = public_codex_program(PUBLIC_PROGRAMS)
+        if not public:
+            raise ValueError('板卡尚未安装可用的公共 Codex')
+        inventory['tools']['codex'] = public
     if any(t not in TOOL_PACKAGES for t in required):
         raise ValueError('无效的工具名称')
-    if not (root / 'runtime/bin/node').is_file():
+    shared_codex_only = required == ['codex'] and (inventory['tools']['codex'] or {}).get('source') == 'device_shared'
+    if not shared_codex_only and not (root / 'runtime/bin/node').is_file():
         if not inventory['runtime']:
             raise ValueError('未发现可复用的受管 Node.js，请先安装运行环境')
         runtime = Path(inventory['runtime']).resolve()
@@ -135,6 +215,8 @@ def reuse_tools(p):
         if not found:
             raise ValueError('板卡未发现可复用的 ' + tool + '，请在 AI 工具安装')
         env = tool_env(p, root)
+        if tool == 'codex':
+            prepend_codex_runtime(env, found)
         env.update(CODEX_HOME=str(root / 'codex-home'), DSH_HOME=str(root / 'harness-home'),
                    DSH_TELEMETRY_MODE='DISABLED')
         version = command([found['binary'], '--version'], env=env, timeout=30)
@@ -142,6 +224,10 @@ def reuse_tools(p):
         if not metadata.is_file():
             private_write(metadata, json.dumps(dict(version=found['version'], binary=found['binary'],
                                                    reused=True)))
+        elif p.get('public_codex'):
+            previous = json.loads(metadata.read_text())
+            previous.pop('prefer_private', None)
+            private_write(metadata, json.dumps(previous))
         result[tool] = dict(version=version, source=found['source'])
     return dict(message='已有程序已验证并接入当前环境；账号和任务未共享', tools=result)
 
@@ -166,7 +252,8 @@ def diagnose(p):
                 disk_free_mb=shutil.disk_usage(str(home)).free // 1024**2,
                 node=version, managed_runtime=runtime.exists(),
                 codex=bool(inventory['tools']['codex']),
-                tool_inventory=inventory,
+                tool_inventory=inventory, public_codex=public_codex_program(PUBLIC_PROGRAMS),
+                public_runtime=public_node_runtime(), public_admin=hasattr(os, 'geteuid') and os.geteuid() == 0,
                 scoped_codex=(root / 'tools/codex/current.json').exists(),
                 scoped_harness=(root / 'tools/harness/current.json').exists(),
                 codex_configured=(root / 'launch.json').exists() and (root / 'codex-home/config.toml').exists(),
@@ -318,13 +405,7 @@ def api_test(p):
         return dict(ok=False, message='网络、TLS 或代理连接失败，请先检查线路')
 
 
-def install_runtime(p):
-    root = scope(p)
-    archive = root / 'node.tar.xz'
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != p['sha256']:
-        raise ValueError('Node.js SHA-256 mismatch')
-    stage = root / ('runtime-stage-' + str(time.time_ns()))
-    stage.mkdir(parents=True)
+def extract_runtime(archive, stage):
     with tarfile.open(str(archive)) as tar:
         members = tar.getmembers()
         for item in members:
@@ -342,12 +423,112 @@ def install_runtime(p):
     children = list(stage.iterdir())
     if len(children) != 1:
         raise ValueError('Unexpected runtime layout')
-    version = command([str(children[0] / 'bin/node'), '--version'])
+    return children[0]
+
+
+def public_node_runtime():
+    marker = PUBLIC_PROGRAMS / 'runtimes/current.json'
+    try:
+        if trusted_program_path(PUBLIC_PROGRAMS, marker):
+            runtime = Path(json.loads(marker.read_text(encoding='utf-8'))['runtime'])
+            node = runtime / 'bin/node'
+            if trusted_program_path(PUBLIC_PROGRAMS, node) and node.is_file() and os.access(node, os.X_OK):
+                return str(runtime)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    codex = public_codex_program(PUBLIC_PROGRAMS)
+    return codex['runtime'] if codex else ''
+
+
+def public_directory(path):
+    for directory in reversed([path, *path.parents]):
+        try:
+            directory.mkdir(mode=0o755)
+            directory.chmod(0o755)
+        except FileExistsError:
+            pass
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError('公共程序目录必须是实际目录')
+        info = directory.stat()
+        if info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError('公共程序目录及其父目录必须由 root 管理')
+    return path
+
+
+@contextmanager
+def public_install_lock():
+    if not hasattr(os, 'geteuid') or os.geteuid() != 0:
+        raise ValueError('请通过板卡的 root SSH 工作环境管理公共程序')
+    import fcntl
+    directory = public_directory(PUBLIC_PROGRAMS)
+    fd = os.open(str(directory / '.edge-switch-programs.lock'),
+                 os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    with os.fdopen(fd, 'rb+') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('板卡正在维护公共程序，请稍后重试') from None
+        yield
+
+
+def write_public_file(path, text, mode=0o644):
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as file:
+            file.write(text)
+            os.fchmod(file.fileno(), mode)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def publish_program(staged, destination):
+    # npm launch links may point within a program tree. Refuse external links
+    # and normalize permissions before publishing it to other Linux users.
+    for path in [staged, *staged.rglob('*')]:
+        if path.is_symlink():
+            target = Path(os.readlink(path))
+            if target.is_absolute() or not trusted_program_path(staged, path):
+                raise ValueError('公共程序包含无法安全共享的链接')
+        else:
+            mode = path.stat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise ValueError('公共程序包含不支持的文件')
+            path.chmod(0o755 if stat.S_ISDIR(mode) or mode & 0o111 else 0o644)
+    staged.rename(destination)
+
+
+def install_runtime(p):
+    root = scope(p)
+    archive = root / 'node.tar.xz'
+    if hashlib.sha256(archive.read_bytes()).hexdigest() != p['sha256']:
+        raise ValueError('Node.js SHA-256 mismatch')
+    if p.get('public'):
+        with public_install_lock():
+            parent = public_directory(PUBLIC_PROGRAMS / 'runtimes')
+            with tempfile.TemporaryDirectory(prefix='.node-', dir=parent) as staging:
+                program = extract_runtime(archive, Path(staging))
+                version = command([str(program / 'bin/node'), '--version'])
+                if not re.fullmatch(r'v\d+\.\d+\.\d+', version):
+                    raise ValueError('无法识别公共 Node.js 的版本')
+                dest = parent / version
+                if dest.exists() or dest.is_symlink():
+                    node = dest / 'bin/node'
+                    if not trusted_program_path(PUBLIC_PROGRAMS, node) or command([str(node), '--version']) != version:
+                        raise ValueError('已存在的公共 Node.js 版本无法验证')
+                else:
+                    publish_program(program, dest)
+                write_public_file(parent / 'current.json', json.dumps(dict(runtime=str(dest), version=version)))
+            archive.unlink()
+            return dict(node=version, path=str(dest), message='已安装或启用板卡公共 Node.js')
     dest = root / 'runtime'
     if dest.exists():
         raise RuntimeError('独立 Node 已存在；不覆盖运行中的版本')
-    children[0].rename(dest)
-    stage.rmdir()
+    with tempfile.TemporaryDirectory(prefix='runtime-stage-', dir=root) as staging:
+        program = extract_runtime(archive, Path(staging))
+        version = command([str(program / 'bin/node'), '--version'])
+        program.rename(dest)
     archive.unlink()
     return dict(node=version, path=str(dest))
 
@@ -372,11 +553,18 @@ def install_tool(p):
     version = p['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', version):
         raise ValueError('需要明确的 npm 版本号，例如 1.2.3')
+    if p.get('public'):
+        if tool != 'codex':
+            raise ValueError('公共工具管理当前支持 Codex')
+        return install_public_codex(p, root, package, binary_name, version)
     found = discover_tools(root)['tools'][tool]
-    if not (root / 'tools' / tool / 'current.json').is_file() and found and found['version'] == version:
+    if (not (root / 'tools' / tool / 'current.json').is_file() and found
+            and found['version'] == version and found['source'] != 'device_shared'):
         return reuse_tools(dict(p, tools=[tool]))
     if not (root / 'runtime/bin/node').exists():
-        raise RuntimeError('请先安装独立 Node.js 运行环境')
+        if not public_node_runtime():
+            raise RuntimeError('请先安装独立 Node.js 运行环境')
+        reuse_tools(dict(p, tools=[]))
     if shutil.disk_usage(str(Path.home())).free < 1536 * 1024**2:
         raise RuntimeError('可用空间不足 1.5 GB')
     dest = root / 'tools' / tool / version
@@ -384,7 +572,7 @@ def install_tool(p):
     if dest.exists():
         binary = dest / 'node_modules/.bin' / binary_name
         result = command([str(binary), '--version'], env, timeout=60)
-        private_write(dest.parent / 'current.json', json.dumps(dict(version=version, binary=str(binary))))
+        private_write(dest.parent / 'current.json', json.dumps(dict(version=version, binary=str(binary), prefer_private=tool == 'codex')))
         return dict(tool=tool, version=result, message='复用已安装版本')
     stage = dest.with_name(version + '.install-' + str(time.time_ns()))
     stage.mkdir(parents=True, mode=0o700)
@@ -396,8 +584,41 @@ def install_tool(p):
     result = command([str(binary), '--version'], env, timeout=60)
     stage.rename(dest)
     binary = dest / 'node_modules/.bin' / binary_name
-    private_write(dest.parent / 'current.json', json.dumps(dict(version=version, binary=str(binary))))
+    private_write(dest.parent / 'current.json', json.dumps(dict(version=version, binary=str(binary), prefer_private=tool == 'codex')))
     return dict(tool=tool, version=result)
+
+
+def install_public_codex(p, root, package, binary_name, version):
+    with public_install_lock():
+        runtime = public_node_runtime()
+        if not runtime:
+            raise ValueError('请先安装板卡公共 Node.js')
+        parent = public_directory(PUBLIC_PROGRAMS / 'tools/codex')
+        dest = parent / version
+        env = prepend_codex_runtime(tool_env(p, root), {'runtime': runtime})
+        env['npm_config_userconfig'] = os.devnull
+        binary = dest / 'node_modules/.bin' / binary_name
+        if dest.exists() or dest.is_symlink():
+            if not trusted_program_path(PUBLIC_PROGRAMS, binary):
+                raise ValueError('已存在的公共 Codex 版本无法验证')
+            result = command([str(binary), '--version'], env=env, timeout=60)
+        else:
+            if shutil.disk_usage(str(parent)).free < 512 * 1024**2:
+                raise ValueError('公共程序分区可用空间不足 512 MB')
+            with tempfile.TemporaryDirectory(prefix='.codex-', dir=parent) as staging:
+                program = Path(staging) / 'program'
+                program.mkdir()
+                npm = str(Path(runtime) / 'bin/npm')
+                command([npm, 'install', '--prefix', str(program), '--engine-strict', '--ignore-scripts',
+                         '--no-audit', '--no-fund', '--fetch-retries=1', '--fetch-timeout=60000',
+                         package + '@' + version], env=env, timeout=1800)
+                result = command([str(program / 'node_modules/.bin' / binary_name), '--version'], env=env, timeout=60)
+                publish_program(program, dest)
+        entry = public_directory(PUBLIC_PROGRAMS / 'bin') / 'codex'
+        if not entry.exists() and not entry.is_symlink():
+            write_public_file(entry, with_codex_resolver(PUBLIC_CODEX_ENTRY), mode=0o755)
+        write_public_file(parent / 'current.json', json.dumps(dict(version=version, binary=str(binary), runtime=runtime)))
+        return dict(tool='codex', version=result, message='板卡公共 Codex 已更新，下次启动时使用新版本')
 
 
 def codex_history_busy(homes):
@@ -774,7 +995,7 @@ def configure(p):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not Path(p['project']).is_dir():
         raise ValueError('工程目录不存在')
-    if not (root / 'tools/codex/current.json').exists():
+    if not (root / 'tools/codex/current.json').exists() and not public_codex_program(PUBLIC_PROGRAMS):
         reuse_tools(dict(p, tools=['codex']))
     official = p.get('auth_mode') == 'chatgpt'
     if official and (root / 'launch.json').exists() and not (root / 'api-launch.json').exists():
@@ -792,11 +1013,11 @@ def configure(p):
     catalog = codex_model_catalog(codex_home, p)
     if catalog is not None:
         config = 'model_catalog_json = ' + json.dumps(str(catalog)) + '\n' + config
-    current = json.loads((root / 'tools/codex/current.json').read_text())
+    current = codex_program(root, PUBLIC_PROGRAMS)
     # Parse with the installed CLI before committing a profile, without making a model request.
     with tempfile.TemporaryDirectory(prefix='config-check-', dir=str(root)) as directory:
         private_write(Path(directory) / 'config.toml', config)
-        env = tool_env(p, root)
+        env = prepend_codex_runtime(tool_env(p, root), current)
         env.update(CODEX_HOME=directory, OPENAI_API_KEY='configuration-check-only')
         command([current['binary'], 'features', 'list'], env=env, timeout=25)
     prepare_codex_history(root)
@@ -806,7 +1027,7 @@ def configure(p):
     private_write(root / 'launch.json', json.dumps(dict(project=p['project'], key=p.get('key', '') if not official else '', auth_mode='chatgpt' if official else 'api', proxy=p.get('proxy', ''), service_id=p.get('service_id', ''))))
     if not official:
         private_write(root / 'api-launch.json', (root / 'launch.json').read_text())
-    private_write(root / 'run-codex.py', CODEX_LAUNCHER)
+    private_write(root / 'run-codex.py', with_codex_resolver(CODEX_LAUNCHER))
     return dict(path=str(codex_home), message='仅配置独立 Codex 终端；未更改共享 VS Code 插件配置')
 
 
@@ -888,7 +1109,9 @@ def official_test(p):
     env['CODEX_HOME'] = str(root / 'codex-chatgpt-home')
     for name in ('OPENAI_API_KEY', 'OPENAI_BASE_URL', 'CODEX_ACCESS_TOKEN'):
         env.pop(name, None)
-    binary = json.loads((root / 'tools/codex/current.json').read_text())['binary']
+    program = codex_program(root, PUBLIC_PROGRAMS)
+    prepend_codex_runtime(env, program)
+    binary = program['binary']
     # An empty temporary project prevents reading the user's source or running project instructions.
     with tempfile.TemporaryDirectory(prefix='official-check-', dir=str(root)) as directory:
         try:
@@ -960,8 +1183,14 @@ def codex_auth_status(p, binary=None):
     env.update(CODEX_HOME=str(home), RUST_LOG='warn')
     env.pop('OPENAI_BASE_URL', None)
     try:
-        if binary is None:
-            binary = json.loads((root / 'tools/codex/current.json').read_text())['binary']
+        try:
+            program = codex_program(root, PUBLIC_PROGRAMS)
+        except FileNotFoundError:
+            if binary is None:
+                raise
+            program = {}
+        prepend_codex_runtime(env, program)
+        binary = binary or program['binary']
         state = probe_codex_account(binary, env)
         if state == 'expired':
             current = credential.stat()
@@ -1255,7 +1484,7 @@ def configure_ide(p):
     binary = max(candidates, key=lambda x: x.stat().st_mtime)
     configure(p)
     private_write(root / 'ide-runtime.json', json.dumps({'binary': str(binary)}))
-    private_write(root / 'run-ide-codex', IDE_LAUNCHER)
+    private_write(root / 'run-ide-codex', with_codex_resolver(IDE_LAUNCHER))
     (root / 'run-ide-codex').chmod(0o700)
     env = tool_env(p, root)
     if p.get('auth_mode') == 'chatgpt':
@@ -1270,7 +1499,23 @@ def configure_ide(p):
                 message='扩展 CLI 已确认 API 登录；请在工作台打开的新 VS Code 窗口使用')
 
 
-IDE_LAUNCHER = '''#!/usr/bin/env python3
+def with_codex_resolver(source):
+    header = '#!/usr/bin/env python3\nimport json, os, stat\nfrom pathlib import Path\n'
+    public_root = 'PUBLIC_PROGRAMS = Path(' + repr(str(PUBLIC_PROGRAMS)) + ')\n'
+    return header + public_root + CODEX_PROGRAM_RESOLVER + '\n' + source
+
+
+PUBLIC_CODEX_ENTRY = '''
+import sys
+program = public_codex_program(PUBLIC_PROGRAMS)
+if not program:
+    raise SystemExit('板卡尚未安装可用的公共 Codex')
+env = prepend_codex_runtime(os.environ.copy(), program)
+os.execve(program['binary'], [program['binary']] + sys.argv[1:], env)
+'''
+
+
+IDE_LAUNCHER = '''
 import json,os,sys
 from pathlib import Path
 root=Path(__file__).resolve().parent
@@ -1288,6 +1533,10 @@ if p.get('auth_mode') != 'chatgpt':
 env.update(CODEX_HOME=str(root/('codex-chatgpt-home' if p.get('auth_mode') == 'chatgpt' else 'codex-home')),
            NO_PROXY='localhost,127.0.0.1,::1',no_proxy='localhost,127.0.0.1,::1')
 env['PATH']=str(root/'runtime/bin')+os.pathsep+env.get('PATH','')
+try:
+    prepend_codex_runtime(env, codex_program(root, PUBLIC_PROGRAMS))
+except (OSError, ValueError, KeyError):
+    pass
 binary=json.loads((root/'ide-runtime.json').read_text())['binary']
 if not Path(binary).is_file():
     raise SystemExit('Codex extension updated; sync from Edge Switch again.')
@@ -1365,7 +1614,8 @@ if p.get('auth_mode') != 'chatgpt':
 env.update(CODEX_HOME=str(root / ('codex-chatgpt-home' if p.get('auth_mode') == 'chatgpt' else 'codex-home')),
            NO_PROXY='localhost,127.0.0.1,::1', no_proxy='localhost,127.0.0.1,::1')
 env['PATH'] = str(root / 'runtime/bin') + os.pathsep + env.get('PATH','')
-tool = json.loads((root / 'tools/codex/current.json').read_text())
+tool = codex_program(root, PUBLIC_PROGRAMS)
+prepend_codex_runtime(env, tool)
 os.chdir(p['project'])
 os.execvpe(tool['binary'], [tool['binary']] + sys.argv[1:], env)
 '''

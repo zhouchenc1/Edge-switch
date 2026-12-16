@@ -5,11 +5,69 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from workbench import remote_agent
 from workbench.remote_agent import discover_tools, reuse_tools
 from workbench.core import vscode_connection_report
 
 
 class SharedToolTests(unittest.TestCase):
+    def test_public_codex_follows_board_version_and_preserves_workspace_override(self):
+        with tempfile.TemporaryDirectory() as folder:
+            board = Path(folder) / 'public'
+            old, other, private = self.fixture(folder)
+            marker = board / 'tools/codex/current.json'
+            marker.parent.mkdir(parents=True)
+            runtime = board / 'runtimes/v24.11.0'
+            node = runtime / 'bin/node'
+            node.parent.mkdir(parents=True)
+            node.touch()
+
+            def publish(version):
+                binary = marker.parent / version / 'codex'
+                binary.parent.mkdir()
+                binary.touch()
+                marker.write_text(json.dumps(dict(version=version, binary=str(binary), runtime=str(runtime))))
+                return str(binary)
+
+            first = publish('1.0.0')
+            with patch.object(remote_agent, 'PUBLIC_PROGRAMS', board), \
+                 patch.object(remote_agent, 'trusted_program_path', return_value=True):
+                for workspace in (old, other):
+                    self.assertEqual(remote_agent.codex_program(workspace, board)['binary'], first)
+                    self.assertEqual(discover_tools(workspace)['tools']['codex']['source'], 'device_shared')
+                second = publish('2.0.0')
+                self.assertEqual(remote_agent.codex_program(other, board)['binary'], second)
+                local_marker = old / 'tools/codex/current.json'
+                local_marker.write_text(json.dumps(dict(binary=str(private), version='1.2.3', prefer_private=True)))
+                self.assertEqual(remote_agent.codex_program(old, board)['binary'], str(private))
+                auth = old / 'codex-home/auth.json'
+                auth.parent.mkdir()
+                auth.write_text('private-account')
+                with patch.object(remote_agent, 'scope', return_value=old), \
+                     patch.object(remote_agent, 'command', return_value='codex-cli 2.0.0') as command:
+                    reuse_tools(dict(tools=['codex'], public_codex=True))
+                    self.assertEqual(command.call_args.args[0][0], second)
+                    self.assertEqual(command.call_args.kwargs['env']['CODEX_HOME'], str(auth.parent))
+                self.assertEqual(json.loads(local_marker.read_text())['binary'], str(private))
+                self.assertEqual(remote_agent.codex_program(old, board)['binary'], second)
+                self.assertEqual(auth.read_text(), 'private-account')
+
+    def test_failed_public_upgrade_leaves_active_version(self):
+        with tempfile.TemporaryDirectory() as folder:
+            public = Path(folder) / 'public'
+            marker = public / 'tools/codex/current.json'
+            marker.parent.mkdir(parents=True)
+            marker.write_text('{"version":"1.0.0"}')
+            with patch.object(remote_agent, 'PUBLIC_PROGRAMS', public), \
+                 patch.object(remote_agent, 'public_install_lock'), \
+                 patch.object(remote_agent, 'public_directory', return_value=marker.parent), \
+                 patch.object(remote_agent, 'public_node_runtime', return_value='/managed/node'), \
+                 patch.object(remote_agent, 'command', side_effect=RuntimeError('download failed')):
+                with self.assertRaisesRegex(RuntimeError, 'download failed'):
+                    remote_agent.install_public_codex({}, Path(folder), '@openai/codex', 'codex', '2.0.0')
+            self.assertEqual(json.loads(marker.read_text())['version'], '1.0.0')
+            self.assertEqual(sorted(item.name for item in marker.parent.iterdir()), ['current.json'])
+
     def fixture(self, directory):
         shared = Path(directory)
         owner, colleague = shared / 'owner', shared / 'colleague'

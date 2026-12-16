@@ -51,7 +51,10 @@ pub async fn start_task(
         "diagnose" => "检查设备",
         "versions" => "查询工具版本",
         "install_runtime" => "安装独立 Node.js",
+        "install_public_runtime" => "准备公共 Node.js",
         "install_tool" => "安装工具",
+        "install_public_codex" => "安装或升级公共 Codex",
+        "use_public_codex" => "使用板卡公共 Codex",
         "reuse_tools" => "接入已有工具",
         "sync_api" => "同步模型服务",
         "api_test" => "测试 API",
@@ -412,9 +415,24 @@ async fn execute(
     match action {
         "diagnose" => core.call(p, scope, "diagnose", json!({}), 60).await,
         "versions" => crate::editor::versions(p).await,
-        "install_runtime" => crate::editor::install_runtime(&core, app, id, p, scope).await,
-        "install_tool" => {
-            let tool = v["tool"].as_str().ok_or("请选择工具")?;
+        "install_runtime" | "install_public_runtime" => {
+            crate::editor::install_runtime(
+                &core,
+                app,
+                id,
+                p,
+                scope,
+                action == "install_public_runtime",
+            )
+            .await
+        }
+        "install_tool" | "install_public_codex" => {
+            let public = action == "install_public_codex";
+            let tool = if public {
+                "codex"
+            } else {
+                v["tool"].as_str().ok_or("请选择工具")?
+            };
             if !store::TOOLS.contains(&tool) {
                 return Err("工具无效".into());
             }
@@ -424,8 +442,18 @@ async fn execute(
                 p,
                 scope,
                 "install_tool",
-                json!({"tool":tool,"version":version,"proxy":core.route(p,tool).await?}),
+                json!({"tool":tool,"version":version,"proxy":core.route(p,tool).await?,"public":public}),
                 1860,
+            )
+            .await
+        }
+        "use_public_codex" => {
+            core.call(
+                p,
+                scope,
+                "reuse_tools",
+                json!({"tools":["codex"],"public_codex":true}),
+                100,
             )
             .await
         }

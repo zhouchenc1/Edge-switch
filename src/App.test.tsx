@@ -290,10 +290,50 @@ describe("桌面工作流", () => {
     expect(screen.getByRole("button", { name: "连接代理" })).toBeTruthy();
     fireEvent.click(screen.getByRole("tab", { name: "AI 工具" }));
     expect(screen.getByRole("button", { name: "查询可用版本" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "使用板卡公共 Codex" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByRole("button", { name: "安装或升级公共 Codex" }),
+    ).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     fireEvent.click(screen.getByRole("button", { name: "← 返回唱片台" }));
     fireEvent.click(screen.getByRole("button", { name: "配置模型服务" }));
     expect(screen.getByRole("tab", { name: "Codex" })).toBeTruthy();
+  });
+  it("root 环境可用同一版本列表安装公共 Codex", async () => {
+    data.profiles[0].user = "root";
+    data.tasks.push({
+      id: "versions",
+      profile_id: data.selected_profile,
+      label: "查询工具版本",
+      state: "已完成",
+      started_at: 0,
+      message: "",
+      result: { codex: { versions: ["0.166.0"] } },
+    });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "配置工作环境" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByRole("tab", { name: "AI 工具" }));
+    expect(
+      screen.getByRole("button", { name: "准备公共 Node.js" }),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByRole("combobox", { name: /Codex/ }), {
+      target: { value: "0.166.0" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "安装或升级公共 Codex" }),
+    );
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith("start_task", {
+        profileId: data.selected_profile,
+        action: "install_public_codex",
+        payload: { version: "0.166.0" },
+      }),
+    );
   });
   it("创建环境时先保存 SSH 与代理配置，再为该环境部署工具", async () => {
     render(<App />);

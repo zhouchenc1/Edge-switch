@@ -173,14 +173,28 @@ pub async fn install_runtime(
     id: &str,
     p: &Profile,
     scope: &str,
+    public: bool,
 ) -> Result<Value, String> {
     let info = core.call(p, scope, "diagnose", json!({}), 60).await?;
-    if info["managed_runtime"] == true {
+    if public {
+        if info["public_admin"] != true {
+            return Err("请通过板卡的 root SSH 工作环境管理公共程序".into());
+        }
+        if info["public_runtime"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty())
+        {
+            return Ok(
+                json!({"message":"板卡已有可用的公共 Node.js","path":info["public_runtime"]}),
+            );
+        }
+    } else if info["managed_runtime"] == true {
         return Ok(json!({"message":"独立 Node.js 已安装"}));
     }
-    if info["tool_inventory"]["runtime"]
-        .as_str()
-        .is_some_and(|v| !v.trim().is_empty())
+    if !public
+        && info["tool_inventory"]["runtime"]
+            .as_str()
+            .is_some_and(|v| !v.trim().is_empty())
     {
         return core
             .call(p, scope, "reuse_tools", json!({"tools":[]}), 100)
@@ -248,8 +262,14 @@ pub async fn install_runtime(
         + "/node.tar.xz";
     tasks::progress(app, id, "通过 SSH 上传并安装运行环境");
     upload(p, &archive, &remote).await?;
-    core.call(p, scope, "install_runtime", json!({"sha256":checksum}), 180)
-        .await
+    core.call(
+        p,
+        scope,
+        "install_runtime",
+        json!({"sha256":checksum,"public":public}),
+        180,
+    )
+    .await
 }
 
 struct Editor {
