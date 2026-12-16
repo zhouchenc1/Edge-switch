@@ -51,12 +51,14 @@ async fn download(
     c: &reqwest::Client,
     url: &str,
     path: &Path,
-    checksum: &str,
+    checksum: Option<&str>,
     limit: u64,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
-    if path.exists() && hash(path).await? == checksum {
-        return Ok(());
+    if let Some(checksum) = checksum {
+        if path.exists() && hash(path).await? == checksum {
+            return Ok(());
+        }
     }
     if !url.starts_with("https://") {
         return Err("下载地址必须为 HTTPS".into());
@@ -92,7 +94,7 @@ async fn download(
         }
         f.sync_all().await.map_err(|e| e.to_string())?;
         drop(f);
-        if format!("{:x}", h.finalize()) != checksum {
+        if checksum.is_some_and(|checksum| format!("{:x}", h.finalize()) != checksum) {
             return Err("下载文件 SHA-256 校验失败，未安装".into());
         }
         if path.exists() {
@@ -251,7 +253,7 @@ pub async fn install_runtime(
         &c,
         &format!("{base}{filename}"),
         &archive,
-        &checksum,
+        Some(&checksum),
         512 * 1024 * 1024,
     )
     .await?;
@@ -373,6 +375,287 @@ async fn editor(core: &Core, app: &tauri::AppHandle, id: &str) -> Result<Editor,
         return Err("固定编辑器版本不匹配，请重新选择".into());
     }
     Ok(editor)
+}
+
+const CODEX_GALLERY: &str = "https://marketplace.visualstudio.com/_apis/public/gallery";
+const VSIX_LIMIT: u64 = 512 * 1024 * 1024;
+const VSIX_CHUNK: u64 = 8 * 1024 * 1024;
+
+async fn vsix_range(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    start: u64,
+    end: u64,
+    expected: Option<(u64, &str)>,
+) -> Result<reqwest::Response, String> {
+    let mut url = url.clone();
+    // Disambiguate byte ranges on HTTP proxies that cache by URL alone.
+    url.query_pairs_mut()
+        .append_pair("edgeRange", &format!("{start}-{end}"));
+    let response = client
+        .get(url)
+        .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+        .timeout(Duration::from_secs(75))
+        .send()
+        .await
+        .map_err(network_error)?
+        .error_for_status()
+        .map_err(network_error)?;
+    if response.url().scheme() != "https"
+        || response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+    {
+        return Err("扩展市场没有返回 HTTPS 分段下载".into());
+    }
+    if let Some((total, tag)) = expected {
+        let range = format!("bytes {start}-{end}/{total}");
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|range| range.to_str().ok())
+            != Some(range.as_str())
+            || response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|tag| tag.to_str().ok())
+                != Some(tag)
+            || response.content_length() != Some(end - start + 1)
+        {
+            return Err("扩展包分段或版本标识不一致".into());
+        }
+    }
+    Ok(response)
+}
+
+async fn download_vsix_ranges(
+    client: &reqwest::Client,
+    asset: &str,
+    path: &Path,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let url = reqwest::Url::parse(asset).map_err(|_| "扩展包下载地址无效")?;
+    let first = vsix_range(client, &url, 0, VSIX_CHUNK - 1, None).await?;
+    let range = first
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|range| range.to_str().ok())
+        .ok_or("扩展市场未返回文件范围")?;
+    let total = range
+        .rsplit_once('/')
+        .and_then(|(_, total)| total.parse::<u64>().ok())
+        .filter(|size| *size > 0 && *size <= VSIX_LIMIT)
+        .ok_or("扩展包大小无效")?;
+    let tag = first
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|tag| tag.to_str().ok())
+        .ok_or("扩展市场未返回文件版本标识")?
+        .to_string();
+    let first_len = total.min(VSIX_CHUNK);
+    if range != format!("bytes 0-{}/{total}", first_len - 1)
+        || first.content_length() != Some(first_len)
+    {
+        return Err("扩展包首段大小不一致".into());
+    }
+    let first = first.bytes().await.map_err(network_error)?;
+    fs::create_dir_all(path.parent().ok_or("缓存目录无效")?).map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.write_all(&first).await.map_err(|e| e.to_string())?;
+    let ranges = futures_util::stream::iter((first_len..total).step_by(VSIX_CHUNK as usize))
+        .map(|start| {
+            let tag = &tag;
+            let url = &url;
+            async move {
+                let end = (start + VSIX_CHUNK).min(total) - 1;
+                let read = || async {
+                    let response = vsix_range(client, url, start, end, Some((total, tag))).await?;
+                    response.bytes().await.map_err(network_error)
+                };
+                match read().await {
+                    Ok(bytes) => Ok(bytes),
+                    Err(_) => read().await,
+                }
+            }
+        })
+        .buffered(8);
+    tokio::pin!(ranges);
+    while let Some(bytes) = ranges.next().await {
+        file.write_all(&bytes?).await.map_err(|e| e.to_string())?;
+    }
+    file.sync_all().await.map_err(|e| e.to_string())?;
+    if file.metadata().await.map_err(|e| e.to_string())?.len() != total {
+        return Err("板卡扩展包下载长度不一致".into());
+    }
+    Ok(())
+}
+
+fn version_property<'a>(release: &'a Value, key: &str) -> Option<&'a str> {
+    release["properties"]
+        .as_array()?
+        .iter()
+        .find(|property| property["key"] == key)?["value"]
+        .as_str()
+}
+
+fn stable_codex_release<'a>(
+    versions: &'a [Value],
+    platform: &str,
+    server: &semver::Version,
+) -> Option<(semver::Version, &'a Value)> {
+    versions
+        .iter()
+        .filter(|release| {
+            release["targetPlatform"] == platform
+                && version_property(release, "Microsoft.VisualStudio.Code.PreRelease")
+                    != Some("true")
+                && version_property(release, "Microsoft.VisualStudio.Code.Engine")
+                    .and_then(|engine| semver::VersionReq::parse(engine).ok())
+                    .is_some_and(|engine| engine.matches(server))
+        })
+        .filter_map(|release| {
+            let version = semver::Version::parse(release["version"].as_str()?).ok()?;
+            version.pre.is_empty().then_some((version, release))
+        })
+        .max_by(|left, right| left.0.cmp(&right.0))
+}
+
+fn codex_update_available(
+    versions: &[Value],
+    platform: &str,
+    installed: Option<&str>,
+    latest: &semver::Version,
+    release: &Value,
+) -> bool {
+    let Some(installed) = installed else {
+        return true;
+    };
+    if let Some(current) = versions.iter().find(|entry| {
+        entry["targetPlatform"] == platform
+            && entry["version"] == installed
+            && version_property(entry, "Microsoft.VisualStudio.Code.PreRelease") == Some("true")
+    }) {
+        // OpenAI's preview line uses higher numerical versions than its corresponding
+        // stable line. Compare their published times when moving to stable.
+        if let (Some(current), Some(latest)) = (
+            current["lastUpdated"].as_str(),
+            release["lastUpdated"].as_str(),
+        ) {
+            return current < latest;
+        }
+    }
+    semver::Version::parse(installed).is_ok_and(|current| current < *latest)
+}
+
+pub async fn codex_extension(
+    core: &Core,
+    app: &tauri::AppHandle,
+    id: &str,
+    p: &Profile,
+    scope: &str,
+    update: bool,
+) -> Result<Value, String> {
+    let editor = editor(core, app, id).await?;
+    let mut status = core
+        .call(
+            p,
+            scope,
+            "ide_extension_status",
+            json!({"commit":editor.commit}),
+            60,
+        )
+        .await?;
+    let platform = status["target_platform"]
+        .as_str()
+        .filter(|platform| ["linux-arm64", "linux-x64"].contains(platform))
+        .ok_or("无法识别板卡的扩展架构")?
+        .to_string();
+    let server = semver::Version::parse(status["server_version"].as_str().unwrap_or(""))
+        .map_err(|_| "无法识别板卡的 VS Code Server 版本")?;
+    tasks::progress(app, id, "查询官方扩展市场的兼容版本");
+    let client = client(p.proxy, p.proxy_port)?;
+    let gallery = client
+        .post(format!("{CODEX_GALLERY}/extensionquery"))
+        .header("Accept", "application/json;api-version=7.2-preview.1")
+        .json(&json!({"filters":[{"criteria":[{"filterType":7,"value":"openai.chatgpt"},
+                  {"filterType":8,"value":"Microsoft.VisualStudio.Code"}],"pageNumber":1,"pageSize":1}],
+                  "assetTypes":[],"flags":147}))
+        .send()
+        .await
+        .map_err(network_error)?
+        .error_for_status()
+        .map_err(network_error)?
+        .json::<Value>()
+        .await
+        .map_err(network_error)?;
+    let extension = &gallery["results"][0]["extensions"][0];
+    if !extension["publisher"]["publisherName"]
+        .as_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("openai"))
+        || extension["extensionName"] != "chatgpt"
+    {
+        return Err("扩展市场未返回 OpenAI Codex".into());
+    }
+    let versions = extension["versions"]
+        .as_array()
+        .ok_or("扩展市场未返回版本列表")?;
+    let (latest, release) = stable_codex_release(versions, &platform, &server)
+        .ok_or("未找到与板卡 VS Code Server 兼容的 Codex 正式版")?;
+    let previous = status["installed_version"].clone();
+    let available =
+        codex_update_available(versions, &platform, previous.as_str(), &latest, release);
+    status["latest_version"] = json!(latest.to_string());
+    status["update_available"] = json!(available);
+    if !update || !available {
+        let installed = previous.as_str().unwrap_or("未安装");
+        status["message"] = json!(format!("板卡扩展 {installed}，市场兼容正式版 {latest}"));
+        return Ok(status);
+    }
+
+    let upload_id = store::new_id();
+    let local = directory(core)
+        .join("downloads")
+        .join(format!("codex-update-{upload_id}.vsix"));
+    let asset = release["files"]
+        .as_array()
+        .and_then(|files| {
+            files
+                .iter()
+                .find(|file| file["assetType"] == "Microsoft.VisualStudio.Services.VSIXPackage")?
+                ["source"]
+                .as_str()
+        })
+        .filter(|url| {
+            url.starts_with(&format!(
+                "https://openai.gallerycdn.vsassets.io/extensions/openai/chatgpt/{latest}/"
+            ))
+        });
+    let package_url = format!("{CODEX_GALLERY}/publishers/openai/vsextensions/chatgpt/{latest}/vspackage?targetPlatform={platform}");
+    let result = async {
+        tasks::progress(app, id, &format!("正在下载板卡 Codex 扩展 {latest}"));
+        if let Some(asset) = asset {
+            if download_vsix_ranges(&client, asset, &local).await.is_err() {
+                let fallback_url = format!("https://openai.gallery.vsassets.io/_apis/public/gallery/publisher/openai/extension/chatgpt/{latest}/assetbyname/Microsoft.VisualStudio.Services.VSIXPackage?targetPlatform={platform}");
+                download(&client, &fallback_url, &local, None, VSIX_LIMIT).await?;
+            }
+        } else {
+            download(&client, &package_url, &local, None, VSIX_LIMIT).await?;
+        }
+        let checksum = hash(&local).await?;
+        let prepared = core.call(p, scope, "prepare", json!({}), 60).await?;
+        let workspace = prepared["path"].as_str().ok_or("远程工作目录无效")?;
+        let remote = format!("{workspace}/codex-update-{upload_id}.vsix");
+        tasks::progress(app, id, "正在上传、校验并安装远程扩展");
+        upload(p, &local, &remote).await?;
+        let mut installed = core.call(p, scope, "update_ide_extension",
+            json!({"commit":editor.commit,"version":latest.to_string(),"installed_version":previous,
+                   "upload_id":upload_id,"sha256":checksum}), 320).await?;
+        installed["latest_version"] = status["latest_version"].clone();
+        installed["update_available"] = json!(false);
+        Ok(installed)
+    }.await;
+    let _ = fs::remove_file(local);
+    result
 }
 pub async fn pin(
     core: &Core,
@@ -715,7 +998,7 @@ async fn download_server(
     let final_url = response.url().to_string();
     drop(response);
     tasks::progress(app, id, "下载并校验匹配版本的 VS Code Server");
-    download(&c, &final_url, &archive, &checksum, size).await?;
+    download(&c, &final_url, &archive, Some(&checksum), size).await?;
     store::atomic_write(
         &marker,
         json!({"sha256":checksum,"size":size})
@@ -805,6 +1088,64 @@ pub async fn import_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_gallery_update_uses_compatible_stable_platform_and_publish_time_for_preview() {
+        let entry = |version: &str, target: &str, engine: &str, preview: &str, published: &str| {
+            json!({"version":version,"targetPlatform":target,"lastUpdated":published,
+            "properties":[
+                {"key":"Microsoft.VisualStudio.Code.PreRelease","value":preview},
+                {"key":"Microsoft.VisualStudio.Code.Engine","value":engine}
+            ]})
+        };
+        let catalog = [
+            entry(
+                "26.51007.21434",
+                "linux-arm64",
+                "^1.96.2",
+                "true",
+                "2026-10-07T04:01:02Z",
+            ),
+            entry(
+                "26.1212.41730",
+                "linux-arm64",
+                "^1.96.2",
+                "false",
+                "2026-12-16T04:13:20Z",
+            ),
+            entry(
+                "26.1213.1",
+                "linux-x64",
+                "^1.96.2",
+                "false",
+                "2026-12-16T04:13:20Z",
+            ),
+            entry(
+                "26.1214.1",
+                "linux-arm64",
+                "^1.130.0",
+                "false",
+                "2026-12-16T04:13:20Z",
+            ),
+        ];
+        let server = semver::Version::parse("1.125.1").unwrap();
+        let (latest, release) = stable_codex_release(&catalog, "linux-arm64", &server).unwrap();
+        assert_eq!(latest.to_string(), "26.1212.41730");
+        assert!(codex_update_available(
+            &catalog,
+            "linux-arm64",
+            Some("26.51007.21434"),
+            &latest,
+            release
+        ));
+        assert!(!codex_update_available(
+            &catalog,
+            "linux-arm64",
+            Some("26.1212.41730"),
+            &latest,
+            release
+        ));
+    }
     #[test]
     fn settings_preserve_values_and_backup() {
         let dir = std::env::temp_dir().join(store::new_id());

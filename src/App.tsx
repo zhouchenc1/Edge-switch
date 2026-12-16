@@ -76,6 +76,8 @@ const actionIcons: Record<string, string> = {
   use_public_codex: toolsIcon,
   reuse_tools: toolsIcon,
   vscode_diagnostics: verifyIcon,
+  check_codex_extension: verifyIcon,
+  update_codex_extension: vscodeIcon,
 };
 function AssetIcon({
   src,
@@ -809,7 +811,16 @@ export function App() {
                     {t("导入 Server 安装包")}
                   </button>
                   {editorButton("读取连接诊断", "vscode_diagnostics")}
+                  {editorButton(
+                    "检查远程 Codex 扩展版本",
+                    "check_codex_extension",
+                  )}
+                  {editorButton(
+                    "更新远程 Codex 扩展",
+                    "update_codex_extension",
+                  )}
                 </div>
+                <CodexExtensionStatus data={data} profileId={editing.id} />
               </div>
             </section>
           </div>
@@ -1155,6 +1166,45 @@ export function App() {
         </Modal>
       )}
     </div>
+  );
+}
+function CodexExtensionStatus({
+  data,
+  profileId,
+}: {
+  data: Snapshot;
+  profileId: string;
+}) {
+  const result = data.tasks
+    .filter(
+      (task) =>
+        task.profile_id === profileId &&
+        task.state === "已完成" &&
+        ["检查远程 Codex 扩展版本", "更新远程 Codex 扩展"].includes(task.label),
+    )
+    .at(-1)?.result as
+    | {
+        installed_version?: string | null;
+        configured_version?: string | null;
+        latest_version?: string;
+        restart_required?: boolean;
+      }
+    | undefined;
+  if (!result?.latest_version) return null;
+  return (
+    <>
+      <p>
+        {t("板卡已安装")} {result.installed_version || t("未安装")}
+        {" · "}
+        {t("市场兼容正式版")} {result.latest_version}
+        {result.configured_version &&
+          result.configured_version !== result.installed_version &&
+          ` · ${t("当前启动器绑定")} ${result.configured_version}`}
+      </p>
+      {result.restart_required && (
+        <p>{t("请重载远程 VS Code 窗口以加载新版。")}</p>
+      )}
+    </>
   );
 }
 function BoardCodexStatus({

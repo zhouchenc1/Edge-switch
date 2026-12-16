@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -5,6 +6,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import zipfile
 
 from workbench import remote_agent
 
@@ -18,13 +20,13 @@ class ExtensionTests(unittest.TestCase):
         server.touch()
         return p, root
 
-    def extension(self, root, arch='linux-aarch64'):
-        package = root / 'openai.chatgpt-1.0.0'
+    def extension(self, root, arch='linux-aarch64', version='1.0.0'):
+        package = root / ('openai.chatgpt-' + version)
         binary = package / 'bin' / arch / 'codex'
         binary.parent.mkdir(parents=True)
         binary.touch()
         binary.chmod(0o700)
-        (package / 'package.json').write_text(json.dumps(dict(publisher='openai', name='chatgpt', version='1.0.0')))
+        (package / 'package.json').write_text(json.dumps(dict(publisher='openai', name='chatgpt', version=version)))
         return package
 
     def test_existing_board_extension_is_copied_and_registered_in_private_directory(self):
@@ -68,6 +70,49 @@ class ExtensionTests(unittest.TestCase):
             (package / 'package.json').write_text('{"publisher":"other","name":"chatgpt"}')
             with patch.object(remote_agent.platform, 'machine', return_value='aarch64'):
                 self.assertEqual(remote_agent.ide_candidates(root / 'another'), [])
+
+    def test_update_switches_only_the_scoped_ide_launcher_after_registration(self):
+        for registers in (True, False):
+            with self.subTest(registers=registers), tempfile.TemporaryDirectory() as folder:
+                home = Path(folder)
+                p, root = self.fixture(home)
+                workspace = root.parent
+                (root / 'bin' / p['commit'] / 'product.json').write_text('{"version":"1.125.1"}')
+                old = self.extension(root / 'extensions') / 'bin/linux-aarch64/codex'
+                marker = workspace / 'ide-runtime.json'
+                marker.write_text(json.dumps(dict(binary=str(old))))
+                (workspace / 'run-ide-codex').touch()
+                config = workspace / 'codex-chatgpt-home/config.toml'
+                config.parent.mkdir()
+                config.write_bytes(b'model_provider = "edge"\n')
+                p.update(version='2.0.0', installed_version='1.0.0', upload_id='c' * 32)
+                archive = workspace / ('codex-update-' + p['upload_id'] + '.vsix')
+                with zipfile.ZipFile(archive, 'w') as bundle:
+                    bundle.writestr('extension/package.json', json.dumps(dict(publisher='openai', name='chatgpt', version=p['version'])))
+                    bundle.writestr('extension/bin/linux-aarch64/codex', b'test')
+                p['sha256'] = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+                def run(args, **kwargs):
+                    if '--install-extension' in args and registers:
+                        self.extension(root / 'extensions', version='2.0.0')
+                    if '--list-extensions' in args:
+                        return 'openai.chatgpt@2.0.0' if registers else 'openai.chatgpt@1.0.0'
+                    return 'codex-cli 0.178.0'
+
+                with patch.object(Path, 'home', return_value=home), \
+                     patch.object(remote_agent.platform, 'machine', return_value='aarch64'), \
+                     patch.dict(sys.modules, fcntl=SimpleNamespace(flock=Mock(), LOCK_EX=1, LOCK_NB=2)), \
+                     patch.object(remote_agent, 'command', side_effect=run):
+                    if registers:
+                        result = remote_agent.update_ide_extension(p)
+                        self.assertEqual(result['configured_version'], '2.0.0')
+                        self.assertTrue(result['restart_required'])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, '尚未注册'):
+                            remote_agent.update_ide_extension(p)
+                        self.assertEqual(json.loads(marker.read_text())['binary'], str(old))
+                self.assertEqual(config.read_bytes(), b'model_provider = "edge"\n')
+                self.assertFalse(archive.exists())
 
 
 if __name__ == '__main__':

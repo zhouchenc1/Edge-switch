@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 import urllib.parse
+import zipfile
 
 
 PROXIES = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy')
@@ -1384,11 +1385,29 @@ def vscode_server(p):
                     codex_extension=any((root / 'extensions').glob('openai.chatgpt-*/package.json')))
 
 
+def codex_extension_arch():
+    return {'aarch64': 'linux-aarch64', 'x86_64': 'linux-x86_64'}.get(platform.machine())
+
+
+def codex_extension_version(value):
+    return tuple(map(int, value.split('.'))) if isinstance(value, str) and re.fullmatch(r'\d{1,6}\.\d{1,6}\.\d{1,6}', value) else ()
+
+
+def registered_codex_version(extension_root):
+    try:
+        entries = json.loads((extension_root / 'extensions.json').read_text(encoding='utf-8'))
+        return next(e['version'] for e in entries if e.get('identifier', {}).get('id', '').lower() == 'openai.chatgpt')
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, StopIteration):
+        return None
+
+
 def ide_candidates(extension_root):
     """Only accept the actual Codex extension with a matching runnable binary."""
-    arch = {'aarch64': 'linux-aarch64', 'x86_64': 'linux-x86_64'}.get(platform.machine())
+    extension_root = Path(extension_root)
+    arch = codex_extension_arch()
+    registered = registered_codex_version(extension_root)
     found = []
-    for package in Path(extension_root).glob('openai.chatgpt-*'):
+    for package in extension_root.glob('openai.chatgpt-*'):
         try:
             manifest = json.loads((package / 'package.json').read_text())
             binary = package / 'bin' / arch / 'codex' if arch else None
@@ -1396,32 +1415,126 @@ def ide_candidates(extension_root):
                     manifest.get('name', '').lower() != 'chatgpt' or not binary or
                     not binary.is_file() or not os.access(str(binary), os.X_OK)):
                 continue
-            found.append((package, binary, manifest.get('version', '')))
+            version = manifest.get('version', '')
+            if codex_extension_version(version):
+                found.append((package, binary, version))
         except (OSError, ValueError, TypeError):
             continue
-    return sorted(found, key=lambda item: item[0].stat().st_mtime, reverse=True)
+    return sorted(found, key=lambda item: (item[2] == registered, codex_extension_version(item[2])), reverse=True)
 
 
-def prepare_ide(p):
-    """Install/reuse and verify on the board, never via the Windows CLI."""
-    commit = p.get('commit', '')
+def ide_server(root, commit):
     if not re.fullmatch('[a-f0-9]{40}', commit):
         raise ValueError('Invalid VS Code commit')
-    root = scope(p) / '.vscode-server'
     server = root / 'bin' / commit / 'bin/code-server'
     if not server.is_file():
-        raise RuntimeError('此环境 VS Code Server 尚未准备好，无法安装远程扩展')
-    extensions = root / 'extensions'
-    extensions.mkdir(parents=True, exist_ok=True, mode=0o700)
-    env = clean_env(p.get('proxy', ''))
-    env.update(VSCODE_AGENT_FOLDER=str(root))
-    args = [str(server), '--extensions-dir', str(extensions), '--user-data-dir', str(root / 'data')]
+        raise RuntimeError('此环境的 VS Code Server 尚未准备好，请先从 Edge Switch 打开 VS Code')
+    return server
+
+
+@contextmanager
+def ide_extension_lock(root):
     import fcntl
     with (root / 'edge-extension.lock').open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise RuntimeError('此环境正在准备 Codex 扩展，请等待本次任务完成')
+            raise RuntimeError('此环境正在准备 Codex 扩展，请等待本次任务完成') from None
+        yield
+
+
+def ide_extension_status(p):
+    workspace = scope(p)
+    root = workspace / '.vscode-server'
+    server = ide_server(root, p.get('commit', ''))
+    product = json.loads((server.parent.parent / 'product.json').read_text(encoding='utf-8'))
+    candidates = ide_candidates(root / 'extensions')
+    selected = None
+    marker = workspace / 'ide-runtime.json'
+    if marker.is_file():
+        current = json.loads(marker.read_text(encoding='utf-8')).get('binary')
+        selected = next((version for _, binary, version in candidates if str(binary) == current), None)
+    arch = codex_extension_arch()
+    if not arch:
+        raise ValueError('远程 Codex 扩展仅支持 ARM64 / x86_64 Linux')
+    return dict(installed_version=candidates[0][2] if candidates else None, configured_version=selected,
+                server_version=product.get('version'), target_platform='linux-arm64' if arch == 'linux-aarch64' else 'linux-x64')
+
+
+def update_ide_extension(p):
+    workspace = scope(p)
+    root = workspace / '.vscode-server'
+    server = ide_server(root, p.get('commit', ''))
+    previous = p.get('installed_version')
+    version = p.get('version')
+    upload_id = p.get('upload_id', '')
+    if not codex_extension_version(version) or not re.fullmatch(r'[a-f0-9]{32}', upload_id):
+        raise ValueError('远程扩展更新参数无效')
+    archive = workspace / ('codex-update-' + upload_id + '.vsix')
+    if archive.is_symlink() or not archive.is_file():
+        raise ValueError('未找到已上传的 Codex 扩展包')
+    arch = codex_extension_arch()
+    if not arch:
+        raise ValueError('远程 Codex 扩展仅支持 ARM64 / x86_64 Linux')
+    extensions = root / 'extensions'
+    env = clean_env(p.get('proxy', ''))
+    env.update(VSCODE_AGENT_FOLDER=str(root))
+    args = [str(server), '--extensions-dir', str(extensions), '--user-data-dir', str(root / 'data')]
+    try:
+        with ide_extension_lock(root):
+            current = ide_extension_status(p)['installed_version']
+            if current != previous:
+                raise RuntimeError('远程扩展版本在更新期间发生变化，请重新检查')
+            digest = hashlib.sha256()
+            with archive.open('rb') as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b''):
+                    digest.update(block)
+            if digest.hexdigest() != p.get('sha256'):
+                raise ValueError('板卡收到的扩展包校验失败')
+            with zipfile.ZipFile(archive) as bundle:
+                manifest_info = bundle.getinfo('extension/package.json')
+                if manifest_info.file_size > 1024 * 1024:
+                    raise ValueError('Codex 扩展清单大小异常')
+                manifest = json.loads(bundle.read(manifest_info))
+                if (manifest.get('publisher', '').lower() != 'openai' or
+                        manifest.get('name', '').lower() != 'chatgpt' or manifest.get('version') != version):
+                    raise ValueError('扩展包与所选 OpenAI Codex 版本不一致')
+                with tempfile.TemporaryDirectory(prefix='codex-extension-check-', dir=workspace) as stage:
+                    binary = Path(stage) / 'codex'
+                    member = bundle.getinfo('extension/bin/' + arch + '/codex')
+                    if not 0 < member.file_size <= 512 * 1024 * 1024:
+                        raise ValueError('扩展内的 Codex CLI 大小异常')
+                    with bundle.open(member) as source, binary.open('wb') as destination:
+                        shutil.copyfileobj(source, destination, 1024 * 1024)
+                    binary.chmod(0o700)
+                    command([str(binary), '--version'], env=tool_env(p, workspace), timeout=20)
+            command(args + ['--install-extension', str(archive), '--force'], env=env, timeout=240)
+            listed = command(args + ['--list-extensions', '--show-versions'], env=env, timeout=30)
+            installed = next((item for item in ide_candidates(extensions) if item[2] == version), None)
+            if not installed or 'openai.chatgpt@' + version not in listed.lower().splitlines():
+                raise RuntimeError('新版 Codex 扩展尚未注册并通过架构检查')
+            binary = installed[1]
+            cli = command([str(binary), '--version'], env=tool_env(p, workspace), timeout=20)
+            if (workspace / 'run-ide-codex').is_file():
+                private_write(workspace / 'ide-runtime.json', json.dumps({'binary': str(binary)}))
+            status = ide_extension_status(p)
+            return dict(status, cli_version=cli, restart_required=True,
+                        message='板卡 Codex 扩展已更新到 %s。请重载远程 VS Code 窗口以加载新版。' % version)
+    finally:
+        archive.unlink(missing_ok=True)
+
+
+def prepare_ide(p):
+    """Install/reuse and verify on the board, never via the Windows CLI."""
+    commit = p.get('commit', '')
+    root = scope(p) / '.vscode-server'
+    server = ide_server(root, commit)
+    extensions = root / 'extensions'
+    extensions.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = clean_env(p.get('proxy', ''))
+    env.update(VSCODE_AGENT_FOLDER=str(root))
+    args = [str(server), '--extensions-dir', str(extensions), '--user-data-dir', str(root / 'data')]
+    with ide_extension_lock(root):
         reused = False
         candidates = ide_candidates(extensions)
         if not candidates:
@@ -1481,7 +1594,7 @@ def configure_ide(p):
     candidates = [item[1] for item in ide_candidates(extension_root)]
     if not candidates:
         raise RuntimeError('请先在远程 VS Code 安装 Codex（openai.chatgpt）扩展，再同步配置')
-    binary = max(candidates, key=lambda x: x.stat().st_mtime)
+    binary = candidates[0]
     configure(p)
     private_write(root / 'ide-runtime.json', json.dumps({'binary': str(binary)}))
     private_write(root / 'run-ide-codex', with_codex_resolver(IDE_LAUNCHER))
@@ -1767,7 +1880,8 @@ os.execvpe(binary, [binary] + args + sys.argv[1:], env)
 def main():
     p = json.load(sys.stdin)
     action = p['action']
-    actions = dict(diagnose=diagnose, vscode_server=vscode_server, prepare_ide=prepare_ide, reuse_tools=reuse_tools, api_test=api_test, install_runtime=install_runtime,
+    actions = dict(diagnose=diagnose, vscode_server=vscode_server, prepare_ide=prepare_ide, ide_extension_status=ide_extension_status,
+                   update_ide_extension=update_ide_extension, reuse_tools=reuse_tools, api_test=api_test, install_runtime=install_runtime,
                    install_tool=install_tool, configure_tool=configure_tool, configure=configure, configure_ide=configure_ide, codex_auth_status=codex_auth_status, import_official_auth=import_official_auth, official_test=official_test,
                    harness_prepare=harness_prepare, harness_start=harness_start,
                    harness_status=harness_status, harness_stop=harness_stop)

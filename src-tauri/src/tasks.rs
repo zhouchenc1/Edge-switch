@@ -73,6 +73,8 @@ pub async fn start_task(
         "proxy_start" => "连接代理",
         "disconnect" => "断开本地连接",
         "vscode" => "打开 VS Code",
+        "check_codex_extension" => "检查远程 Codex 扩展版本",
+        "update_codex_extension" => "更新远程 Codex 扩展",
         "editor_pin" => "固定编辑器版本",
         "vscode_diagnostics" => "读取连接日志",
         "import_server" => "导入服务端安装包",
@@ -614,6 +616,17 @@ async fn execute(
         }
         "harness" => harness(&core, app, id, p, scope).await,
         "vscode" => crate::editor::open(&core, app, id, p, scope).await,
+        "check_codex_extension" | "update_codex_extension" => {
+            crate::editor::codex_extension(
+                &core,
+                app,
+                id,
+                p,
+                scope,
+                action == "update_codex_extension",
+            )
+            .await
+        }
         "editor_pin" => crate::editor::pin(&core, app, id, v["path"].as_str()).await,
         "vscode_diagnostics" => crate::editor::diagnostics(&core, scope),
         "import_server" => {

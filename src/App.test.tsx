@@ -370,6 +370,37 @@ describe("桌面工作流", () => {
       payload: {},
     });
   });
+  it("当前工作环境可查看和更新远程 Codex 扩展", async () => {
+    data.tasks.push({
+      id: "extension-check",
+      profile_id: data.selected_profile,
+      label: "检查远程 Codex 扩展版本",
+      state: "已完成",
+      started_at: 0,
+      message: "",
+      result: {
+        installed_version: "26.51007.21434",
+        latest_version: "26.1212.41730",
+      },
+    });
+    render(<App />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "配置工作环境" }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByRole("tab", { name: "AI 工具" }));
+    expect(screen.getByText(/市场兼容正式版 26\.1212\.41730/)).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", { name: "更新远程 Codex 扩展" }),
+    );
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith("start_task", {
+        profileId: data.selected_profile,
+        action: "update_codex_extension",
+        payload: {},
+      }),
+    );
+  });
   it("管理区持续保留导航，切换功能不需要重新展开", async () => {
     await models();
     expect(screen.queryByRole("button", { name: "总览与任务" })).toBeNull();
