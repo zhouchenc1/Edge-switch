@@ -579,10 +579,12 @@ pub async fn codex_extension(
         .post(format!("{CODEX_GALLERY}/extensionquery"))
         .header("Accept", "application/json;api-version=7.2-preview.1")
         .header(reqwest::header::ACCEPT_ENCODING, "gzip")
-        .json(&json!({"filters":[{"criteria":[{"filterType":7,"value":"openai.chatgpt"},
+        .json(
+            &json!({"filters":[{"criteria":[{"filterType":7,"value":"openai.chatgpt"},
                   {"filterType":8,"value":"Microsoft.VisualStudio.Code"},
                   {"filterType":23,"value":platform}],"pageNumber":1,"pageSize":1}],
-                  "assetTypes":["Microsoft.VisualStudio.Services.VSIXPackage"],"flags":147}))
+                  "assetTypes":["Microsoft.VisualStudio.Services.VSIXPackage"],"flags":147}),
+        )
         .send()
         .await
         .map_err(network_error)?
