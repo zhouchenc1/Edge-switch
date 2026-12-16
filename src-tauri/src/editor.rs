@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -574,20 +575,34 @@ pub async fn codex_extension(
         .map_err(|_| "无法识别板卡的 VS Code Server 版本")?;
     tasks::progress(app, id, "查询官方扩展市场的兼容版本");
     let client = client(p.proxy, p.proxy_port)?;
-    let gallery = client
+    let response = client
         .post(format!("{CODEX_GALLERY}/extensionquery"))
         .header("Accept", "application/json;api-version=7.2-preview.1")
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .json(&json!({"filters":[{"criteria":[{"filterType":7,"value":"openai.chatgpt"},
-                  {"filterType":8,"value":"Microsoft.VisualStudio.Code"}],"pageNumber":1,"pageSize":1}],
-                  "assetTypes":[],"flags":147}))
+                  {"filterType":8,"value":"Microsoft.VisualStudio.Code"},
+                  {"filterType":23,"value":platform}],"pageNumber":1,"pageSize":1}],
+                  "assetTypes":["Microsoft.VisualStudio.Services.VSIXPackage"],"flags":147}))
         .send()
         .await
         .map_err(network_error)?
         .error_for_status()
-        .map_err(network_error)?
-        .json::<Value>()
-        .await
         .map_err(network_error)?;
+    let compressed = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|value| value == "gzip");
+    let body = response.bytes().await.map_err(network_error)?;
+    let mut decoded = Vec::new();
+    let body = if compressed {
+        flate2::read::GzDecoder::new(body.as_ref())
+            .read_to_end(&mut decoded)
+            .map_err(|_| "无法解压扩展市场的版本列表")?;
+        decoded.as_slice()
+    } else {
+        body.as_ref()
+    };
+    let gallery: Value = serde_json::from_slice(body).map_err(|_| "无法解析扩展市场的版本列表")?;
     let extension = &gallery["results"][0]["extensions"][0];
     if !extension["publisher"]["publisherName"]
         .as_str()
