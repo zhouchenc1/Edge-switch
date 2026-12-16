@@ -37,7 +37,7 @@ PUBLIC_PROGRAMS = Path('/opt/edge-switch')
 
 # The standalone remote launcher uses the same resolver as the agent so a newly
 # opened CLI follows the public version without rewriting workspace settings.
-CODEX_PROGRAM_RESOLVER = """
+CODEX_PROGRAM_RESOLVER = r"""
 def trusted_program_path(root, path):
     try:
         path = Path(path)
@@ -86,7 +86,7 @@ def codex_program(workspace, public_root):
     if public:
         return public
     if private is None:
-        raise FileNotFoundError('未找到工作环境 Codex，请安装或接入已有工具')
+        raise FileNotFoundError('\u672a\u627e\u5230\u5de5\u4f5c\u73af\u5883 Codex\uff0c\u8bf7\u5b89\u88c5\u6216\u63a5\u5165\u5df2\u6709\u5de5\u5177')
     return private
 
 
@@ -112,7 +112,7 @@ def private_write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     tmp = path.with_name(path.name + '.tmp')
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w') as stream:
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
         stream.write(text)
     os.chmod(str(tmp), 0o600)
     os.replace(str(tmp), str(path))
@@ -1501,7 +1501,7 @@ def configure_ide(p):
 
 def with_codex_resolver(source):
     header = '#!/usr/bin/env python3\nimport json, os, stat\nfrom pathlib import Path\n'
-    public_root = 'PUBLIC_PROGRAMS = Path(' + repr(str(PUBLIC_PROGRAMS)) + ')\n'
+    public_root = 'PUBLIC_PROGRAMS = Path(' + ascii(str(PUBLIC_PROGRAMS)) + ')\n'
     return header + public_root + CODEX_PROGRAM_RESOLVER + '\n' + source
 
 
