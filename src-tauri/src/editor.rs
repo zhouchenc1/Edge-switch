@@ -965,7 +965,10 @@ fn valid_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn parse_server_metadata(meta: &Value, expected_commit: &str) -> Result<(String, String), String> {
-    if meta["version"].as_str().is_some_and(|v| v != expected_commit) {
+    if meta["version"]
+        .as_str()
+        .is_some_and(|v| v != expected_commit)
+    {
         return Err("官方元数据版本与当前 VS Code commit 不一致".into());
     }
     let Some(raw_hash) = meta["sha256hash"].as_str() else {
@@ -1234,7 +1237,10 @@ mod tests {
             "sha256hash": sha.to_uppercase()
         });
         let (url, parsed_sha) = parse_server_metadata(&valid, &commit).unwrap();
-        assert_eq!(url, "https://vscode.download.prss.microsoft.com/server.tar.gz");
+        assert_eq!(
+            url,
+            "https://vscode.download.prss.microsoft.com/server.tar.gz"
+        );
         assert_eq!(parsed_sha, sha);
 
         let wrong_commit = json!({
