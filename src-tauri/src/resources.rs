@@ -59,20 +59,73 @@ impl Drop for Managed {
     }
 }
 
+enum ForwardError {
+    PortBusy(String),
+    Other(String),
+}
+impl ForwardError {
+    fn into_message(self) -> String {
+        match self {
+            Self::PortBusy(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+fn is_remote_port_busy(lines: &[String]) -> bool {
+    lines.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("remote port forwarding failed")
+            || lower.contains("forwarding failed for listen port")
+    })
+}
+fn classify_forward_error(lines: &[String], reverse: bool, remote: u16) -> String {
+    if reverse && remote > 0 && is_remote_port_busy(lines) {
+        return format!("板卡代理端口 {remote} 已被占用");
+    }
+    let detail = lines.iter().rev().find_map(|line| {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.is_empty()
+            || lower.starts_with("debug1:")
+            || lower.starts_with("debug2:")
+            || lower.starts_with("debug3:")
+            || lower.starts_with("authenticated to ")
+        {
+            None
+        } else {
+            Some(trimmed)
+        }
+    });
+    if let Some(line) = detail {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("host key verification failed") {
+            return "主机指纹校验失败，请先在 SSH 终端确认设备指纹".into();
+        }
+        if lower.contains("permission denied") {
+            return "SSH 认证失败，请检查用户名和私钥授权".into();
+        }
+        if lower.contains("connection refused") || lower.contains("timed out") {
+            return "无法连接板卡 SSH 端口，请检查设备网络和端口号".into();
+        }
+        let summary: String = line.chars().take(160).collect();
+        return format!("SSH 转发未建立：{summary}");
+    }
+    "SSH 转发未建立，请检查端口、密钥和主机指纹".into()
+}
+
 async fn forward(
     p: &Profile,
     local: u16,
     remote: u16,
     reverse: bool,
-) -> Result<(Child, u16), String> {
+) -> Result<(Child, u16), ForwardError> {
     if reverse {
         tokio::time::timeout(
             Duration::from_secs(3),
             tokio::net::TcpStream::connect(("127.0.0.1", local)),
         )
         .await
-        .map_err(|_| "本机代理连接超时")?
-        .map_err(|_| "本机代理端口不可用")?;
+        .map_err(|_| ForwardError::Other("本机代理连接超时".into()))?
+        .map_err(|_| ForwardError::Other("本机代理端口不可用".into()))?;
     }
     let mut c = transport::ssh(p, true);
     let mapping = if reverse {
@@ -93,17 +146,26 @@ async fn forward(
     c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(child.stderr.take().ok_or("SSH 日志不可用")?).lines();
+    let spawned = c.spawn();
+    let mut child = spawned.map_err(|e| ForwardError::Other(e.to_string()))?;
+    let Some(stderr) = child.stderr.take() else {
+        return Err(ForwardError::Other("SSH 日志不可用".into()));
+    };
+    let mut reader = BufReader::new(stderr).lines();
     let ready = async {
-        while let Some(line) = reader.next_line().await.map_err(|e| e.to_string())? {
+        let mut lines = Vec::new();
+        loop {
+            let next = reader.next_line().await;
+            let Some(line) = next.map_err(|e| ForwardError::Other(e.to_string()))? else {
+                break;
+            };
             if reverse && line.contains("Allocated port ") {
                 let port = line
                     .split("Allocated port ")
                     .nth(1)
                     .and_then(|v| v.split_whitespace().next())
                     .and_then(|v| v.parse::<u16>().ok())
-                    .ok_or("SSH 分配端口无效")?;
+                    .ok_or_else(|| ForwardError::Other("SSH 分配端口无效".into()))?;
                 return Ok(port);
             }
             if reverse && remote > 0 && line.contains("remote forward success") {
@@ -112,12 +174,21 @@ async fn forward(
             if !reverse && line.contains("Local forwarding listening on 127.0.0.1 port") {
                 return Ok(remote);
             }
+            if lines.len() >= 64 {
+                lines.remove(0);
+            }
+            lines.push(line);
         }
-        Err::<u16, String>("SSH 转发未建立，请检查端口、密钥和主机指纹".into())
+        let msg = classify_forward_error(&lines, reverse, remote);
+        if reverse && remote > 0 && is_remote_port_busy(&lines) {
+            Err(ForwardError::PortBusy(msg))
+        } else {
+            Err(ForwardError::Other(msg))
+        }
     };
     let port = tokio::time::timeout(Duration::from_secs(20), ready)
         .await
-        .map_err(|_| "SSH 转发建立超时")??;
+        .map_err(|_| ForwardError::Other("SSH 转发建立超时".into()))??;
     tokio::spawn(async move { while matches!(reader.next_line().await, Ok(Some(_))) {} });
     Ok((child, port))
 }
@@ -131,7 +202,14 @@ impl Managed {
         background: bool,
         identity: Option<HarnessIdentity>,
     ) -> Result<Self, String> {
-        let (mut child, remote) = forward(&p, local, remote, reverse).await?;
+        let (mut child, remote) = match forward(&p, local, remote, reverse).await {
+            Ok(pair) => pair,
+            Err(ForwardError::PortBusy(_)) if reverse && remote > 0 => {
+                let fallback = forward(&p, local, 0, true).await;
+                fallback.map_err(ForwardError::into_message)?
+            }
+            Err(err) => return Err(err.into_message()),
+        };
         let status = Arc::new(Mutex::new(Status {
             kind: if reverse { "proxy" } else { "harness" }.into(),
             state: "已连接".into(),
@@ -248,5 +326,25 @@ mod tests {
         info["port"] = json!(4000);
         info["running"] = json!(false);
         assert!(!identity.matches(&info, 3000, 4000));
+    }
+    #[test]
+    fn detects_remote_port_busy_and_formats_clear_reason() {
+        let lines = vec![
+            "debug1: remote forward failure for: listen 43795, connect 127.0.0.1:7890".into(),
+            "Error: remote port forwarding failed for listen port 43795".into(),
+        ];
+        assert!(is_remote_port_busy(&lines));
+        let msg = classify_forward_error(&lines, true, 43795);
+        assert!(msg.contains("43795") && msg.contains("已被占用"));
+    }
+    #[test]
+    fn classifies_host_key_and_auth_forward_errors() {
+        let host_key = vec!["Host key verification failed.".into()];
+        assert!(!is_remote_port_busy(&host_key));
+        let host_msg = classify_forward_error(&host_key, true, 43795);
+        assert!(host_msg.contains("指纹"));
+        let denied = vec!["user@host: Permission denied (publickey).".into()];
+        let auth_msg = classify_forward_error(&denied, true, 0);
+        assert!(auth_msg.contains("认证失败"));
     }
 }

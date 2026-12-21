@@ -380,7 +380,15 @@ class ManagedTunnel:
         self.board, self.local_port, self.factory = board, local_port, factory
         self.log = log or (lambda text: None)
         self.stop_event = threading.Event()
-        self.connection = factory(board, local_port, remote_port=remote_port)
+        try:
+            self.connection = factory(board, local_port, remote_port=remote_port)
+        except RuntimeError as exc:
+            text = str(exc).lower()
+            if remote_port and ('remote port forwarding failed' in text or
+                                'forwarding failed for listen port' in text):
+                self.connection = factory(board, local_port, remote_port=0)
+            else:
+                raise
         self.port = self.connection.port
         self.state = '已连接'
         self.signature = (board.profile.host, board.profile.port, board.profile.user,

@@ -387,6 +387,24 @@ class TunnelTests(unittest.TestCase):
         child.terminate.assert_called_once()
         child.kill.assert_not_called()
 
+    def test_managed_tunnel_falls_back_to_ephemeral_port_when_cached_port_is_busy(self):
+        board = core.Board(core.Profile(), 'c' * 32)
+        requested = []
+
+        def fake_factory(_board, _local, remote_port=0):
+            requested.append(remote_port)
+            if remote_port == 43795:
+                raise RuntimeError('Error: remote port forwarding failed for listen port 43795')
+            conn = MagicMock(port=38423, alive=True)
+            return conn
+
+        managed = core.ManagedTunnel(board, 7890, remote_port=43795, factory=fake_factory)
+        try:
+            self.assertEqual(requested, [43795, 0])
+            self.assertEqual(managed.port, 38423)
+        finally:
+            managed.close()
+
 
 if __name__ == '__main__':
     unittest.main()
