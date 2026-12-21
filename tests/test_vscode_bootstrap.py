@@ -86,6 +86,34 @@ class ServerTests(unittest.TestCase):
             self.assertEqual(checksum, sha)
             self.assertEqual(archive.read_bytes(), content)
 
+    def test_download_falls_back_to_official_metadata_api_when_head_omits_sha256(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as folder:
+            content = b'official-server-cdn-no-header'
+            sha = hashlib.sha256(content).hexdigest()
+            def run(args, **kwargs):
+                if '-I' in args:
+                    Path(args[args.index('-D') + 1]).write_text('Content-Length: ' + str(len(content)))
+                    return subprocess.CompletedProcess(args, 0, b'https://vscode.download.prss.microsoft.com/server.tar.gz', b'')
+                payload = json.dumps(dict(
+                    version=COMMIT,
+                    url='https://vscode.download.prss.microsoft.com/server.tar.gz',
+                    sha256hash=sha.upper(),
+                )).encode('utf-8')
+                return subprocess.CompletedProcess(args, 0, payload, b'')
+            def chunk(args, **kwargs):
+                Path(args[args.index('-o') + 1]).write_bytes(content)
+                Path(args[args.index('-D') + 1]).write_text('Content-Range: bytes 0-%d/%d' % (len(content) - 1, len(content)))
+                process = MagicMock(returncode=0)
+                process.poll.return_value = 0
+                return process
+            with patch('workbench.vscode_server.shutil.which', return_value='curl'), \
+                 patch('workbench.vscode_server.subprocess.run', side_effect=run), \
+                 patch('workbench.vscode_server.subprocess.Popen', side_effect=chunk):
+                archive, checksum = download_server(COMMIT, 'arm64', folder, True, 7890, lambda s: None)
+            self.assertEqual(checksum, sha)
+            self.assertEqual(archive.read_bytes(), content)
+
     def test_download_failure_keeps_completed_chunks_without_promoting_cache(self):
         import subprocess
         with tempfile.TemporaryDirectory() as folder:

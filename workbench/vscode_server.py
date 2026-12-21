@@ -100,6 +100,26 @@ def download_server(commit, arch, cache, use_proxy, port, progress):
         hashes = re.findall(r'^x-sha256:\s*([0-9a-f]{64})', text, re.I | re.M)
         sizes = re.findall(r'^content-length:\s*(\d+)', text, re.I | re.M)
         final_url = result.stdout.decode().strip()
+        if not hashes:
+            meta_url = ('https://update.code.visualstudio.com/api/versions/commit:' +
+                        commit + '/server-linux-' + arch + '/stable')
+            for route in routes:
+                try:
+                    meta_res = subprocess.run([*request_args(route), '--max-time', '30', meta_url],
+                                              capture_output=True, timeout=35,
+                                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                    if meta_res.returncode == 0:
+                        meta = json.loads(meta_res.stdout.decode('utf-8'))
+                        official_hash = str(meta.get('sha256hash', '')).lower()
+                        official_url = str(meta.get('url', ''))
+                        if (meta.get('version') in (None, commit) and
+                                re.fullmatch('[0-9a-f]{64}', official_hash) and
+                                official_url.startswith('https://')):
+                            hashes = [official_hash]
+                            final_url = official_url
+                            break
+                except (subprocess.TimeoutExpired, ValueError, OSError):
+                    pass
         if not hashes or not sizes or not final_url.startswith('https://'):
             raise RuntimeError('官方未返回 SHA-256、大小或 HTTPS 下载地址，已停止安装')
         checksum, size = hashes[-1].lower(), int(sizes[-1])

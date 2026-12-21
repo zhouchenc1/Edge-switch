@@ -666,7 +666,7 @@ pub async fn codex_extension(
         upload(p, &local, &remote).await?;
         let mut installed = core.call(p, scope, "update_ide_extension",
             json!({"commit":editor.commit,"version":latest.to_string(),"installed_version":previous,
-                   "upload_id":upload_id,"sha256":checksum}), 320).await?;
+                   "upload_id":upload_id,"sha256":checksum}), 660).await?;
         installed["latest_version"] = status["latest_version"].clone();
         installed["update_available"] = json!(false);
         Ok(installed)
@@ -892,7 +892,7 @@ pub async fn open(
                 scope,
                 "prepare_ide",
                 json!({"commit":e.commit,"proxy":proxy}),
-                300,
+                660,
             )
             .await?;
         if extension["ready"] != true {
@@ -958,6 +958,32 @@ fn patch_settings(path: &Path, changes: &Value) -> Result<(), String> {
         &serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?,
     )
 }
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn parse_server_metadata(meta: &Value, expected_commit: &str) -> Result<(String, String), String> {
+    if meta["version"].as_str().is_some_and(|v| v != expected_commit) {
+        return Err("官方元数据版本与当前 VS Code commit 不一致".into());
+    }
+    let Some(raw_hash) = meta["sha256hash"].as_str() else {
+        return Err("官方未返回 SHA-256，已停止安装".into());
+    };
+    let checksum = raw_hash.to_lowercase();
+    if !valid_sha256(&checksum) {
+        return Err("官方 SHA-256 格式无效".into());
+    }
+    let Some(url) = meta["url"].as_str() else {
+        return Err("官方未返回服务端下载地址".into());
+    };
+    let parsed = url::Url::parse(url).map_err(|_| "服务端下载地址无效")?;
+    if parsed.scheme() != "https" {
+        return Err("服务端下载地址不是 HTTPS".into());
+    }
+    Ok((url.to_string(), checksum))
+}
 async fn download_server(
     core: &Core,
     app: &tauri::AppHandle,
@@ -991,18 +1017,6 @@ async fn download_server(
     if response.url().scheme() != "https" {
         return Err("服务端下载地址不是 HTTPS".into());
     }
-    let checksum = response
-        .headers()
-        .get("x-sha256")
-        .and_then(|v| v.to_str().ok())
-        .ok_or("官方未返回 SHA-256，已停止安装")?
-        .to_lowercase();
-    if !regex::Regex::new("^[a-f0-9]{64}$")
-        .unwrap()
-        .is_match(&checksum)
-    {
-        return Err("官方 SHA-256 格式无效".into());
-    }
     let size = response
         .headers()
         .get("content-length")
@@ -1012,8 +1026,38 @@ async fn download_server(
     if size == 0 || size > 1024 * 1024 * 1024 {
         return Err("服务端大小异常".into());
     }
-    let final_url = response.url().to_string();
+    let header_checksum = response
+        .headers()
+        .get("x-sha256")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_lowercase);
+    let mut final_url = response.url().to_string();
     drop(response);
+    let checksum = match header_checksum {
+        Some(value) => {
+            if !valid_sha256(&value) {
+                return Err("官方 SHA-256 格式无效".into());
+            }
+            value
+        }
+        None => {
+            let meta_base = "https://update.code.visualstudio.com/api/versions";
+            let meta_url = format!("{meta_base}/commit:{commit}/server-linux-{arch}/stable");
+            let meta: Value = c
+                .get(&meta_url)
+                .send()
+                .await
+                .map_err(network_error)?
+                .error_for_status()
+                .map_err(network_error)?
+                .json()
+                .await
+                .map_err(network_error)?;
+            let (official_url, official_hash) = parse_server_metadata(&meta, commit)?;
+            final_url = official_url;
+            official_hash
+        }
+    };
     tasks::progress(app, id, "下载并校验匹配版本的 VS Code Server");
     download(&c, &final_url, &archive, Some(&checksum), size).await?;
     store::atomic_write(
@@ -1179,5 +1223,39 @@ mod tests {
     #[test]
     fn ssh_config_rejects_newline() {
         assert!(ssh_quote("x\nHost *").is_err());
+    }
+    #[test]
+    fn server_metadata_validates_official_https_url_and_sha256() {
+        let commit = "a".repeat(40);
+        let sha = "b".repeat(64);
+        let valid = json!({
+            "version": commit,
+            "url": "https://vscode.download.prss.microsoft.com/server.tar.gz",
+            "sha256hash": sha.to_uppercase()
+        });
+        let (url, parsed_sha) = parse_server_metadata(&valid, &commit).unwrap();
+        assert_eq!(url, "https://vscode.download.prss.microsoft.com/server.tar.gz");
+        assert_eq!(parsed_sha, sha);
+
+        let wrong_commit = json!({
+            "version": "c".repeat(40),
+            "url": "https://vscode.download.prss.microsoft.com/server.tar.gz",
+            "sha256hash": sha
+        });
+        assert!(parse_server_metadata(&wrong_commit, &commit).is_err());
+
+        let insecure = json!({
+            "version": commit,
+            "url": "http://vscode.download.prss.microsoft.com/server.tar.gz",
+            "sha256hash": sha
+        });
+        assert!(parse_server_metadata(&insecure, &commit).is_err());
+
+        let bad_hash = json!({
+            "version": commit,
+            "url": "https://vscode.download.prss.microsoft.com/server.tar.gz",
+            "sha256hash": "not-a-sha256"
+        });
+        assert!(parse_server_metadata(&bad_hash, &commit).is_err());
     }
 }

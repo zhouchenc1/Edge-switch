@@ -1508,7 +1508,7 @@ def update_ide_extension(p):
                         shutil.copyfileobj(source, destination, 1024 * 1024)
                     binary.chmod(0o700)
                     command([str(binary), '--version'], env=tool_env(p, workspace), timeout=20)
-            command(args + ['--install-extension', str(archive), '--force'], env=env, timeout=240)
+            command(args + ['--install-extension', str(archive), '--force'], env=env, timeout=600)
             listed = command(args + ['--list-extensions', '--show-versions'], env=env, timeout=30)
             installed = next((item for item in ide_candidates(extensions) if item[2] == version), None)
             if not installed or 'openai.chatgpt@' + version not in listed.lower().splitlines():
@@ -1568,9 +1568,20 @@ def prepare_ide(p):
             listed = command(args + ['--list-extensions'], env=env, timeout=30)
             registered = 'openai.chatgpt' in [line.strip().lower() for line in listed.splitlines()]
             if not registered or not ide_candidates(extensions):
-                command(args + ['--install-extension', 'openai.chatgpt'], env=env, timeout=180)
+                command(args + ['--install-extension', 'openai.chatgpt'], env=env, timeout=600)
             listed = command(args + ['--list-extensions'], env=env, timeout=30)
-        except RuntimeError:
+        except RuntimeError as exc:
+            detail = str(exc).strip()
+            if '操作超时' in detail:
+                raise RuntimeError(
+                    '板卡 Codex 扩展安装或解压超时（超过 600 秒）；请检查板卡磁盘性能或网络速度后重试。远程窗口尚未作为同步成功处理。'
+                ) from None
+            summary = next((line.strip() for line in reversed(detail.splitlines()) if line.strip()), '')
+            if summary:
+                raise RuntimeError(
+                    '板卡 Codex 扩展安装或注册验证失败（%s）；请检查该环境代理和扩展市场线路。远程窗口尚未作为同步成功处理。'
+                    % summary[:240]
+                ) from None
             raise RuntimeError('板卡 Codex 扩展安装或注册验证失败；请检查该环境代理和扩展市场线路。远程窗口尚未作为同步成功处理。') from None
         candidates = ide_candidates(extensions)
         if not candidates or 'openai.chatgpt' not in [line.strip().lower() for line in listed.splitlines()]:

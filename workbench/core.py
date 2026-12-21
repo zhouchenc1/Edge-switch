@@ -678,7 +678,7 @@ def open_vscode(board, data_dir, api=None, proxy='', progress=None):
         progress('VS Code：正在准备远程 Codex 扩展与当前环境认证…')
         if p.codex_auth != 'chatgpt' and p.protocol != 'responses':
             raise ValueError('Codex 插件需要 Responses 协议')
-        extension = board.call('prepare_ide', commit=commit, proxy=proxy, timeout=300)
+        extension = board.call('prepare_ide', commit=commit, proxy=proxy, timeout=660)
         if not extension.get('ready'):
             raise RuntimeError('板卡 Codex 扩展尚未验证就绪，未同步登录配置')
         progress('VS Code：' + extension['message'])

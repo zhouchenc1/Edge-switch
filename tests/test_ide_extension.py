@@ -114,6 +114,38 @@ class ExtensionTests(unittest.TestCase):
                 self.assertEqual(config.read_bytes(), b'model_provider = "edge"\n')
                 self.assertFalse(archive.exists())
 
+    def test_prepare_ide_uses_extended_timeout_and_surfaces_timeout_and_error_detail(self):
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            p, _ = self.fixture(home)
+            timeouts = []
+
+            def timeout_run(args, **kwargs):
+                if '--list-extensions' in args:
+                    return ''
+                timeouts.append(kwargs.get('timeout'))
+                raise RuntimeError('操作超时；已停止本次任务进程，保留安装阶段目录供排查')
+
+            with patch.object(Path, 'home', return_value=home), \
+                 patch.object(remote_agent.platform, 'machine', return_value='aarch64'), \
+                 patch.dict(sys.modules, fcntl=SimpleNamespace(flock=Mock(), LOCK_EX=1, LOCK_NB=2)), \
+                 patch.object(remote_agent, 'command', side_effect=timeout_run):
+                with self.assertRaisesRegex(RuntimeError, '超时（超过 600 秒）'):
+                    remote_agent.prepare_ide(p)
+            self.assertEqual(timeouts, [600])
+
+            def fail_run(args, **kwargs):
+                if '--list-extensions' in args:
+                    return ''
+                raise RuntimeError('line1\nError: EACCES permission denied')
+
+            with patch.object(Path, 'home', return_value=home), \
+                 patch.object(remote_agent.platform, 'machine', return_value='aarch64'), \
+                 patch.dict(sys.modules, fcntl=SimpleNamespace(flock=Mock(), LOCK_EX=1, LOCK_NB=2)), \
+                 patch.object(remote_agent, 'command', side_effect=fail_run):
+                with self.assertRaisesRegex(RuntimeError, 'EACCES permission denied'):
+                    remote_agent.prepare_ide(p)
+
 
 if __name__ == '__main__':
     unittest.main()
